@@ -3,7 +3,7 @@
 use chrono::{Local, NaiveDate};
 use eframe::egui::{self, Color32, RichText};
 
-use crate::db::{Db, DocSummary, database_url, redact_password};
+use crate::db::{DB_PATH_ENV, Db, DocSummary, default_db_path};
 use crate::model::{Client, DocKind, Document, Item, Profile, comma, yen};
 use crate::pdf::{self, Fonts};
 
@@ -124,12 +124,12 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             status: None,
         };
-        app.connect();
+        app.open_db();
         app
     }
 
-    fn connect(&mut self) {
-        match Db::connect(&database_url()) {
+    fn open_db(&mut self) {
+        match Db::open(&default_db_path()) {
             Ok(db) => {
                 self.db = Some(db);
                 self.db_error = None;
@@ -324,6 +324,21 @@ impl App {
                 self.ok(format!("PDF を出力しました: {}", path.display()));
             }
             Err(e) => self.err(e.into()),
+        }
+    }
+
+    /// すべてのデータを 1 ファイルに書き出す（保存先はダイアログで選ぶ）
+    fn backup(&mut self) {
+        let Some(db) = self.db.as_ref() else { return };
+        let name = format!("見積書請求書_backup_{}.sqlite3", Local::now().format("%Y%m%d_%H%M"));
+        let mut dialog = rfd::FileDialog::new().add_filter("SQLite", &["sqlite3"]).set_file_name(name);
+        if let Some(home) = std::env::var_os("HOME") {
+            dialog = dialog.set_directory(std::path::PathBuf::from(home).join("Documents"));
+        }
+        let Some(path) = dialog.save_file() else { return };
+        match db.backup_to(&path) {
+            Ok(()) => self.ok(format!("バックアップを保存しました: {}", path.display())),
+            Err(e) => self.err(e),
         }
     }
 
@@ -679,6 +694,7 @@ impl App {
 
     fn ui_profile(&mut self, ui: &mut egui::Ui) {
         let mut save = false;
+        let mut backup = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
             let p = &mut self.profile_edit;
             ui.heading("発行者設定（帳票の差出人）");
@@ -736,7 +752,19 @@ impl App {
             if ui.button(RichText::new("💾 保存").size(15.0)).clicked() {
                 save = true;
             }
+
+            ui.add_space(16.0);
+            ui.separator();
+            ui.label(RichText::new("データ").strong());
+            ui.label(format!("保存場所: {}", default_db_path().display()));
+            if ui.button("バックアップを保存…").on_hover_text("すべてのデータを 1 つのファイルに書き出します").clicked()
+            {
+                backup = true;
+            }
         });
+        if backup {
+            self.backup();
+        }
         if save {
             let Some(db) = self.db.as_mut() else { return };
             match db.save_profile(&self.profile_edit) {
@@ -751,18 +779,19 @@ impl App {
 
     fn ui_db_error(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("データベースに接続できません");
+            ui.heading("データファイルを開けません");
             ui.add_space(8.0);
             if let Some(e) = &self.db_error {
                 ui.colored_label(Color32::from_rgb(200, 40, 40), e);
             }
             ui.add_space(8.0);
-            ui.label("プロジェクトのディレクトリで以下を実行してから「再接続」を押してください:");
-            ui.code("docker compose up -d");
-            ui.label(format!("接続先: {}", redact_password(&database_url())));
+            ui.label(format!("保存場所: {}", default_db_path().display()));
+            ui.label(format!(
+                "フォルダの書き込み権限を確認してください。別の場所を使うときは環境変数 {DB_PATH_ENV} で指定できます。"
+            ));
             ui.add_space(8.0);
-            if ui.button("再接続").clicked() {
-                self.connect();
+            if ui.button("もう一度開く").clicked() {
+                self.open_db();
             }
         });
     }

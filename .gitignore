@@ -9,3 +9,6 @@
 /works/
 # 開発マシン固有の Claude Code 用メモ
 CLAUDE.local.md
+# SQLite のデータファイル（ESTIMATE_INVOICE_DB でリポジトリ内を指したときの保険）
+*.sqlite3
+*.sqlite3-journal

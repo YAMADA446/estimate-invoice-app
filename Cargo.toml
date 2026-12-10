@@ -2,7 +2,7 @@
 name = "estimate-invoice-app"
 version = "0.1.0"
 edition = "2024"
-description = "見積書・請求書を作成して PDF 出力する macOS デスクトップアプリ（egui + krilla + PostgreSQL）"
+description = "見積書・請求書を作成して PDF 出力する macOS デスクトップアプリ（egui + krilla + SQLite）"
 license = "MIT"
 repository = "https://github.com/YAMADA446/estimate-invoice-app"
 readme = "README.md"
@@ -13,6 +13,6 @@ anyhow = "1.0.105"
 chrono = "0.4.45"
 eframe = "0.38.0"
 krilla = "0.8.2"
-postgres = { version = "0.19.15", features = ["with-chrono-0_4"] }
 rfd = "0.18.0"
+rusqlite = { version = "0.43.0", features = ["bundled", "chrono"] }
 ttf-parser = "0.25.1"

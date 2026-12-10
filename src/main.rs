@@ -33,6 +33,20 @@ fn main() -> anyhow::Result<()> {
         let dir = args.get(pos + 1).map(String::as_str).unwrap_or(".");
         return render_samples(dir);
     }
+    // データファイルの場所を表示する（make db-shell 用）
+    if args.iter().any(|a| a == "--db-path") {
+        println!("{}", db::default_db_path().display());
+        return Ok(());
+    }
+    // SQL ファイルをデータファイルに投入する（make seed-local 用）。スキーマは開くときに適用される
+    if let Some(pos) = args.iter().position(|a| a == "--seed") {
+        let file = args.get(pos + 1).ok_or_else(|| anyhow::anyhow!("--seed には SQL ファイルを指定してください"))?;
+        let path = db::default_db_path();
+        let mut db = db::Db::open(&path)?;
+        db.execute_sql_file(std::path::Path::new(file))?;
+        println!("{} を {} に投入しました", file, path.display());
+        return Ok(());
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -1,39 +1,34 @@
-//! PostgreSQL（Docker）へのアクセス。
+//! データの保存（SQLite・アプリに組み込み）。
+//!
+//! DB は 1 ファイルで、既定は `~/Library/Application Support/見積書請求書/data.sqlite3`。
+//! 環境変数 `ESTIMATE_INVOICE_DB` で別のパスを指定できる。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
-use postgres::{Client as PgClient, NoTls, Row};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::model::{Client, DocKind, Document, Item, Profile, Totals, build_number};
 
-const SCHEMA: &str = include_str!("../migrations/001_init.sql");
+/// スキーマの変更履歴。i 番目まで適用済みなら `PRAGMA user_version` が i+1。
+/// 変更するときは既存の要素を書き換えず、末尾に追加する。
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql")];
 
-pub const DEFAULT_DATABASE_URL: &str = "host=127.0.0.1 port=55432 user=app password=app dbname=estimate_invoice";
+pub const DB_PATH_ENV: &str = "ESTIMATE_INVOICE_DB";
 
-pub fn database_url() -> String {
-    std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string())
-}
-
-/// 画面表示用に接続文字列のパスワードを伏せる（`password=...` 形式と `postgres://user:pass@host` 形式）
-pub fn redact_password(url: &str) -> String {
-    if let Some((scheme, rest)) = url.split_once("://") {
-        if let Some((userinfo, host)) = rest.split_once('@')
-            && let Some((user, _)) = userinfo.split_once(':')
-        {
-            return format!("{scheme}://{user}:***@{host}");
-        }
-        return url.to_string();
+/// DB ファイルのパス（環境変数 `ESTIMATE_INVOICE_DB` があればそれを使う）
+pub fn default_db_path() -> PathBuf {
+    if let Some(p) = std::env::var_os(DB_PATH_ENV).filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
     }
-    url.split_whitespace()
-        .map(|kv| if kv.starts_with("password=") { "password=***" } else { kv })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join("Library/Application Support/見積書請求書/data.sqlite3")
 }
 
 pub struct Db {
-    conn: PgClient,
+    conn: Connection,
 }
 
 /// 一覧表示用
@@ -48,57 +43,117 @@ pub struct DocSummary {
 }
 
 impl Db {
-    pub fn connect(url: &str) -> Result<Self> {
-        let mut conn = PgClient::connect(url, NoTls)
-            .with_context(|| "データベースに接続できません。`docker compose up -d` を実行してください")?;
-        conn.batch_execute(SCHEMA).context("スキーマの適用に失敗しました")?;
-        Ok(Self { conn })
+    /// DB ファイルを開く（なければフォルダごと作る）。スキーマは未適用の分だけ適用する。
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("フォルダを作成できません: {}", dir.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("データファイルを開けません: {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    /// テスト用のメモリ上の DB
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        // 外部キー（ON DELETE CASCADE / SET NULL）は接続ごとに有効にする必要がある
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mut db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let current: usize = self.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? as usize;
+        if current > MIGRATIONS.len() {
+            bail!(
+                "このデータファイルは新しい版のアプリで作られています（スキーマ版 {current}）。アプリを更新してください"
+            );
+        }
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(sql).with_context(|| format!("スキーマの適用に失敗しました（版 {}）", i + 1))?;
+            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    /// SQL ファイルをまとめて実行する（`seed.local.sql` の投入用）。途中で失敗したら何も反映しない。
+    pub fn execute_sql_file(&mut self, path: &Path) -> Result<()> {
+        let sql = std::fs::read_to_string(path).with_context(|| format!("読み込めません: {}", path.display()))?;
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(&sql).with_context(|| format!("SQL の実行に失敗しました: {}", path.display()))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// DB 全体を 1 ファイルに書き出す（`VACUUM INTO`）。既存のファイルは置き換える。
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            std::fs::remove_file(dest)
+                .with_context(|| format!("既存のファイルを置き換えられません: {}", dest.display()))?;
+        }
+        let dest_str = dest.to_str().context("保存先のパスに使えない文字が含まれています")?;
+        self.conn.execute("VACUUM INTO ?1", params![dest_str]).context("バックアップに失敗しました")?;
+        Ok(())
     }
 
     // ---------- profile ----------
 
     pub fn load_profile(&mut self) -> Result<Profile> {
-        let r = self.conn.query_one(
+        Ok(self.conn.query_row(
             "SELECT name, postal_code, address1, address2, registration_number, tel, bank_info,
                     seal_text, number_suffix, estimate_notes, invoice_notes, overtime_rate
              FROM profile WHERE id = 1",
-            &[],
-        )?;
-        Ok(Profile {
-            name: r.get(0),
-            postal_code: r.get(1),
-            address1: r.get(2),
-            address2: r.get(3),
-            registration_number: r.get(4),
-            tel: r.get(5),
-            bank_info: r.get(6),
-            seal_text: r.get(7),
-            number_suffix: r.get(8),
-            estimate_notes: r.get(9),
-            invoice_notes: r.get(10),
-            overtime_rate: r.get(11),
-        })
+            [],
+            |r| {
+                Ok(Profile {
+                    name: r.get(0)?,
+                    postal_code: r.get(1)?,
+                    address1: r.get(2)?,
+                    address2: r.get(3)?,
+                    registration_number: r.get(4)?,
+                    tel: r.get(5)?,
+                    bank_info: r.get(6)?,
+                    seal_text: r.get(7)?,
+                    number_suffix: r.get(8)?,
+                    estimate_notes: r.get(9)?,
+                    invoice_notes: r.get(10)?,
+                    overtime_rate: r.get(11)?,
+                })
+            },
+        )?)
     }
 
     pub fn save_profile(&mut self, p: &Profile) -> Result<()> {
         self.conn.execute(
-            "UPDATE profile SET name=$1, postal_code=$2, address1=$3, address2=$4,
-                    registration_number=$5, tel=$6, bank_info=$7, seal_text=$8,
-                    number_suffix=$9, estimate_notes=$10, invoice_notes=$11, overtime_rate=$12
+            "UPDATE profile SET name=?1, postal_code=?2, address1=?3, address2=?4,
+                    registration_number=?5, tel=?6, bank_info=?7, seal_text=?8,
+                    number_suffix=?9, estimate_notes=?10, invoice_notes=?11, overtime_rate=?12
              WHERE id = 1",
-            &[
-                &p.name,
-                &p.postal_code,
-                &p.address1,
-                &p.address2,
-                &p.registration_number,
-                &p.tel,
-                &p.bank_info,
-                &p.seal_text,
-                &p.number_suffix,
-                &p.estimate_notes,
-                &p.invoice_notes,
-                &p.overtime_rate,
+            params![
+                p.name,
+                p.postal_code,
+                p.address1,
+                p.address2,
+                p.registration_number,
+                p.tel,
+                p.bank_info,
+                p.seal_text,
+                p.number_suffix,
+                p.estimate_notes,
+                p.invoice_notes,
+                p.overtime_rate,
             ],
         )?;
         Ok(())
@@ -107,136 +162,137 @@ impl Db {
     // ---------- clients ----------
 
     pub fn list_clients(&mut self) -> Result<Vec<Client>> {
-        let rows = self
+        let mut stmt = self
             .conn
-            .query("SELECT id, name, honorific, postal_code, address1, address2 FROM clients ORDER BY name", &[])?;
-        Ok(rows
-            .iter()
-            .map(|r| Client {
-                id: Some(r.get(0)),
-                name: r.get(1),
-                honorific: r.get(2),
-                postal_code: r.get(3),
-                address1: r.get(4),
-                address2: r.get(5),
+            .prepare("SELECT id, name, honorific, postal_code, address1, address2 FROM clients ORDER BY name")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Client {
+                id: Some(r.get(0)?),
+                name: r.get(1)?,
+                honorific: r.get(2)?,
+                postal_code: r.get(3)?,
+                address1: r.get(4)?,
+                address2: r.get(5)?,
             })
-            .collect())
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn save_client(&mut self, c: &Client) -> Result<i32> {
         match c.id {
             Some(id) => {
                 self.conn.execute(
-                    "UPDATE clients SET name=$2, honorific=$3, postal_code=$4, address1=$5, address2=$6
-                     WHERE id=$1",
-                    &[&id, &c.name, &c.honorific, &c.postal_code, &c.address1, &c.address2],
+                    "UPDATE clients SET name=?2, honorific=?3, postal_code=?4, address1=?5, address2=?6
+                     WHERE id=?1",
+                    params![id, c.name, c.honorific, c.postal_code, c.address1, c.address2],
                 )?;
                 Ok(id)
             }
-            None => {
-                let r = self.conn.query_one(
-                    "INSERT INTO clients (name, honorific, postal_code, address1, address2)
-                     VALUES ($1,$2,$3,$4,$5) RETURNING id",
-                    &[&c.name, &c.honorific, &c.postal_code, &c.address1, &c.address2],
-                )?;
-                Ok(r.get(0))
-            }
+            None => Ok(self.conn.query_row(
+                "INSERT INTO clients (name, honorific, postal_code, address1, address2)
+                 VALUES (?1,?2,?3,?4,?5) RETURNING id",
+                params![c.name, c.honorific, c.postal_code, c.address1, c.address2],
+                |r| r.get(0),
+            )?),
         }
     }
 
     pub fn delete_client(&mut self, id: i32) -> Result<()> {
-        self.conn.execute("DELETE FROM clients WHERE id=$1", &[&id])?;
+        self.conn.execute("DELETE FROM clients WHERE id=?1", params![id])?;
         Ok(())
     }
 
     // ---------- documents ----------
 
     pub fn list_documents(&mut self, kind: DocKind) -> Result<Vec<DocSummary>> {
-        // 金額は SQL では計算せず、明細を読んで Totals::compute で出す。
-        // （PostgreSQL の round(double precision) は 0.5 を偶数側に丸めるため、編集画面・PDF とずれる）
-        let docs = self.conn.query(
-            "SELECT id, doc_number, issue_date, client_name, subject
-             FROM documents WHERE kind = $1
-             ORDER BY issue_date DESC, id DESC",
-            &[&kind.as_db()],
-        )?;
+        // 金額は SQL では計算せず、明細を読んで Totals::compute で出す（編集画面・PDF と同じ計算にする）
         let mut items: HashMap<i32, Vec<Item>> = HashMap::new();
-        for r in self.conn.query(
-            "SELECT i.document_id, i.description, i.quantity, i.unit, i.unit_price, i.tax_rate
-             FROM document_items i JOIN documents d ON d.id = i.document_id
-             WHERE d.kind = $1
-             ORDER BY i.document_id, i.position",
-            &[&kind.as_db()],
-        )? {
-            let doc_id: i32 = r.get(0);
-            items.entry(doc_id).or_default().push(Item {
-                description: r.get(1),
-                quantity: r.get(2),
-                unit: r.get(3),
-                unit_price: r.get(4),
-                tax_rate: r.get(5),
-            });
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.document_id, i.description, i.quantity, i.unit, i.unit_price, i.tax_rate
+                 FROM document_items i JOIN documents d ON d.id = i.document_id
+                 WHERE d.kind = ?1
+                 ORDER BY i.document_id, i.position",
+            )?;
+            let mut rows = stmt.query(params![kind.as_db()])?;
+            while let Some(r) = rows.next()? {
+                let doc_id: i32 = r.get(0)?;
+                items.entry(doc_id).or_default().push(Item {
+                    description: r.get(1)?,
+                    quantity: r.get(2)?,
+                    unit: r.get(3)?,
+                    unit_price: r.get(4)?,
+                    tax_rate: r.get(5)?,
+                });
+            }
         }
-        Ok(docs
-            .iter()
-            .map(|r| {
-                let id: i32 = r.get(0);
-                let subject: String = r.get(4);
-                let doc_items = items.remove(&id).unwrap_or_default();
-                let title = if subject.is_empty() {
-                    doc_items.first().map(|i| i.description.clone()).unwrap_or_default()
-                } else {
-                    subject
-                };
-                DocSummary {
-                    id,
-                    doc_number: r.get(1),
-                    issue_date: r.get(2),
-                    client_name: r.get(3),
-                    title,
-                    total: Totals::compute(&doc_items).total(),
-                }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, doc_number, issue_date, client_name, subject
+             FROM documents WHERE kind = ?1
+             ORDER BY issue_date DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![kind.as_db()], |r| {
+            let id: i32 = r.get(0)?;
+            let subject: String = r.get(4)?;
+            let doc_items = items.remove(&id).unwrap_or_default();
+            let title = if subject.is_empty() {
+                doc_items.first().map(|i| i.description.clone()).unwrap_or_default()
+            } else {
+                subject
+            };
+            Ok(DocSummary {
+                id,
+                doc_number: r.get(1)?,
+                issue_date: r.get(2)?,
+                client_name: r.get(3)?,
+                title,
+                total: Totals::compute(&doc_items).total(),
             })
-            .collect())
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn load_document(&mut self, id: i32) -> Result<Document> {
-        let r = self.conn.query_one(
-            "SELECT id, kind, doc_number, issue_date, client_id, client_name, client_honorific,
-                    client_postal_code, client_address1, client_address2, subject, valid_period,
-                    payment_due, notes, source_estimate_id
-             FROM documents WHERE id=$1",
-            &[&id],
-        )?;
-        let items = self
-            .conn
-            .query(
+        let items = {
+            let mut stmt = self.conn.prepare(
                 "SELECT description, quantity, unit, unit_price, tax_rate
-                 FROM document_items WHERE document_id=$1 ORDER BY position",
-                &[&id],
-            )?
-            .iter()
-            .map(row_to_item)
-            .collect();
-        let kind: String = r.get(1);
-        Ok(Document {
-            id: Some(r.get(0)),
-            kind: DocKind::from_db(&kind),
-            doc_number: r.get(2),
-            issue_date: r.get(3),
-            client_id: r.get(4),
-            client_name: r.get(5),
-            client_honorific: r.get(6),
-            client_postal_code: r.get(7),
-            client_address1: r.get(8),
-            client_address2: r.get(9),
-            subject: r.get(10),
-            valid_period: r.get(11),
-            payment_due: r.get(12),
-            notes: r.get(13),
-            source_estimate_id: r.get(14),
-            items,
-        })
+                 FROM document_items WHERE document_id=?1 ORDER BY position",
+            )?;
+            stmt.query_map(params![id], row_to_item)?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let doc = self
+            .conn
+            .query_row(
+                "SELECT id, kind, doc_number, issue_date, client_id, client_name, client_honorific,
+                        client_postal_code, client_address1, client_address2, subject, valid_period,
+                        payment_due, notes, source_estimate_id
+                 FROM documents WHERE id=?1",
+                params![id],
+                |r| {
+                    let kind: String = r.get(1)?;
+                    Ok(Document {
+                        id: Some(r.get(0)?),
+                        kind: DocKind::from_db(&kind),
+                        doc_number: r.get(2)?,
+                        issue_date: r.get(3)?,
+                        client_id: r.get(4)?,
+                        client_name: r.get(5)?,
+                        client_honorific: r.get(6)?,
+                        client_postal_code: r.get(7)?,
+                        client_address1: r.get(8)?,
+                        client_address2: r.get(9)?,
+                        subject: r.get(10)?,
+                        valid_period: r.get(11)?,
+                        payment_due: r.get(12)?,
+                        notes: r.get(13)?,
+                        source_estimate_id: r.get(14)?,
+                        items: Vec::new(),
+                    })
+                },
+            )
+            .optional()?
+            .with_context(|| format!("帳票が見つかりません（id={id}）"))?;
+        Ok(Document { items, ..doc })
     }
 
     /// 次の採番（EST-YYYYMMDD-{suffix}{n}）
@@ -245,7 +301,9 @@ impl Db {
         loop {
             let n = build_number(kind, date, suffix, seq);
             let exists: bool =
-                self.conn.query_one("SELECT EXISTS(SELECT 1 FROM documents WHERE doc_number=$1)", &[&n])?.get(0);
+                self.conn.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE doc_number=?1)", params![n], |r| {
+                    r.get(0)
+                })?;
             if !exists {
                 return Ok(n);
             }
@@ -258,66 +316,75 @@ impl Db {
         if d.doc_number.trim().is_empty() {
             d.doc_number = self.next_number(d.kind, d.issue_date, suffix)?;
         }
-        let mut tx = self.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let id: i32 = match d.id {
             Some(id) => {
                 tx.execute(
-                    "UPDATE documents SET doc_number=$2, issue_date=$3, client_id=$4, client_name=$5,
-                        client_honorific=$6, client_postal_code=$7, client_address1=$8,
-                        client_address2=$9, subject=$10, valid_period=$11, payment_due=$12,
-                        notes=$13, source_estimate_id=$14, updated_at=now()
-                     WHERE id=$1",
-                    &[
-                        &id,
-                        &d.doc_number,
-                        &d.issue_date,
-                        &d.client_id,
-                        &d.client_name,
-                        &d.client_honorific,
-                        &d.client_postal_code,
-                        &d.client_address1,
-                        &d.client_address2,
-                        &d.subject,
-                        &d.valid_period,
-                        &d.payment_due,
-                        &d.notes,
-                        &d.source_estimate_id,
+                    "UPDATE documents SET doc_number=?2, issue_date=?3, client_id=?4, client_name=?5,
+                        client_honorific=?6, client_postal_code=?7, client_address1=?8,
+                        client_address2=?9, subject=?10, valid_period=?11, payment_due=?12,
+                        notes=?13, source_estimate_id=?14, updated_at=CURRENT_TIMESTAMP
+                     WHERE id=?1",
+                    params![
+                        id,
+                        d.doc_number,
+                        d.issue_date,
+                        d.client_id,
+                        d.client_name,
+                        d.client_honorific,
+                        d.client_postal_code,
+                        d.client_address1,
+                        d.client_address2,
+                        d.subject,
+                        d.valid_period,
+                        d.payment_due,
+                        d.notes,
+                        d.source_estimate_id,
                     ],
                 )?;
-                tx.execute("DELETE FROM document_items WHERE document_id=$1", &[&id])?;
+                tx.execute("DELETE FROM document_items WHERE document_id=?1", params![id])?;
                 id
             }
-            None => tx
-                .query_one(
-                    "INSERT INTO documents (kind, doc_number, issue_date, client_id, client_name,
-                        client_honorific, client_postal_code, client_address1, client_address2,
-                        subject, valid_period, payment_due, notes, source_estimate_id)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id",
-                    &[
-                        &d.kind.as_db(),
-                        &d.doc_number,
-                        &d.issue_date,
-                        &d.client_id,
-                        &d.client_name,
-                        &d.client_honorific,
-                        &d.client_postal_code,
-                        &d.client_address1,
-                        &d.client_address2,
-                        &d.subject,
-                        &d.valid_period,
-                        &d.payment_due,
-                        &d.notes,
-                        &d.source_estimate_id,
-                    ],
-                )?
-                .get(0),
+            None => tx.query_row(
+                "INSERT INTO documents (kind, doc_number, issue_date, client_id, client_name,
+                    client_honorific, client_postal_code, client_address1, client_address2,
+                    subject, valid_period, payment_due, notes, source_estimate_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) RETURNING id",
+                params![
+                    d.kind.as_db(),
+                    d.doc_number,
+                    d.issue_date,
+                    d.client_id,
+                    d.client_name,
+                    d.client_honorific,
+                    d.client_postal_code,
+                    d.client_address1,
+                    d.client_address2,
+                    d.subject,
+                    d.valid_period,
+                    d.payment_due,
+                    d.notes,
+                    d.source_estimate_id,
+                ],
+                |r| r.get(0),
+            )?,
         };
-        for (pos, it) in d.items.iter().enumerate() {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare(
                 "INSERT INTO document_items (document_id, position, description, quantity, unit, unit_price, tax_rate)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
-                &[&id, &(pos as i32), &it.description, &it.quantity, &it.unit, &it.unit_price, &it.tax_rate],
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
             )?;
+            for (pos, it) in d.items.iter().enumerate() {
+                stmt.execute(params![
+                    id,
+                    pos as i64,
+                    it.description,
+                    it.quantity,
+                    it.unit,
+                    it.unit_price,
+                    it.tax_rate
+                ])?;
+            }
         }
         tx.commit()?;
         d.id = Some(id);
@@ -325,26 +392,202 @@ impl Db {
     }
 
     pub fn delete_document(&mut self, id: i32) -> Result<()> {
-        self.conn.execute("DELETE FROM documents WHERE id=$1", &[&id])?;
+        self.conn.execute("DELETE FROM documents WHERE id=?1", params![id])?;
         Ok(())
     }
 }
 
-fn row_to_item(r: &Row) -> Item {
-    Item { description: r.get(0), quantity: r.get(1), unit: r.get(2), unit_price: r.get(3), tax_rate: r.get(4) }
+fn row_to_item(r: &Row) -> rusqlite::Result<Item> {
+    Ok(Item {
+        description: r.get(0)?,
+        quantity: r.get(1)?,
+        unit: r.get(2)?,
+        unit_price: r.get(3)?,
+        tax_rate: r.get(4)?,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::redact_password;
+    use super::*;
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    fn sample_client(db: &mut Db) -> Client {
+        let mut c = Client {
+            id: None,
+            name: "株式会社サンプル".into(),
+            honorific: "御中".into(),
+            postal_code: "123-4567".into(),
+            address1: "東京都サンプル区見本町一丁目2番3号".into(),
+            address2: "サンプルタワー20F".into(),
+        };
+        c.id = Some(db.save_client(&c).unwrap());
+        c
+    }
+
+    fn sample_invoice(db: &mut Db, client: &Client) -> Document {
+        let profile = db.load_profile().unwrap();
+        let mut d = Document::new(DocKind::Invoice, date(2026, 10, 30), &profile);
+        d.apply_client(client);
+        d.subject = "2026年10月分業務委託作業請求書".into();
+        d.items = vec![
+            Item {
+                description: "業務委託料".into(), unit: "ヶ月".into(), unit_price: 500_000, ..Item::default()
+            },
+            Item {
+                description: "超過精算".into(), quantity: 0.5, unit: "h".into(), unit_price: 3_001, tax_rate: 10
+            },
+            Item {
+                description: "軽減税率の品目".into(),
+                quantity: 1.0,
+                unit: "個".into(),
+                unit_price: 105,
+                tax_rate: 8,
+            },
+        ];
+        d
+    }
 
     #[test]
-    fn redacts_password_in_both_formats() {
-        assert_eq!(
-            redact_password("host=127.0.0.1 port=55432 user=app password=s3cret dbname=x"),
-            "host=127.0.0.1 port=55432 user=app password=*** dbname=x"
-        );
-        assert_eq!(redact_password("postgres://app:s3cret@localhost:5432/x"), "postgres://app:***@localhost:5432/x");
-        assert_eq!(redact_password("postgres://localhost/x"), "postgres://localhost/x");
+    fn new_db_has_default_profile_and_latest_schema() {
+        let mut db = Db::open_in_memory().unwrap();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        let p = db.load_profile().unwrap();
+        assert_eq!(p.number_suffix, "Y");
+        assert_eq!(p.overtime_rate, 3_000);
+        assert!(p.invoice_notes.contains('\n'));
+    }
+
+    #[test]
+    fn reopening_a_file_keeps_data_and_does_not_reapply_schema() {
+        let dir = std::env::temp_dir().join(format!("estimate-invoice-test-{}", std::process::id()));
+        let path = dir.join("nested/data.sqlite3");
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut db = Db::open(&path).unwrap();
+            let mut p = db.load_profile().unwrap();
+            p.name = "見本　太郎".into();
+            db.save_profile(&p).unwrap();
+        }
+        let mut db = Db::open(&path).unwrap();
+        assert_eq!(db.load_profile().unwrap().name, "見本　太郎");
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn document_round_trip_and_numbering() {
+        let mut db = Db::open_in_memory().unwrap();
+        let client = sample_client(&mut db);
+        let mut d = sample_invoice(&mut db, &client);
+        let id = db.save_document(&mut d, "Y").unwrap();
+        assert_eq!(d.doc_number, "INV-20261030-Y1");
+
+        let loaded = db.load_document(id).unwrap();
+        assert_eq!(loaded, d);
+        assert_eq!(loaded.payment_due, Some(date(2026, 11, 30)));
+
+        // 同じ日の 2 件目は連番が進む
+        let mut d2 = sample_invoice(&mut db, &client);
+        db.save_document(&mut d2, "Y").unwrap();
+        assert_eq!(d2.doc_number, "INV-20261030-Y2");
+
+        // 更新すると明細は置き換わる
+        d.items.truncate(1);
+        db.save_document(&mut d, "Y").unwrap();
+        assert_eq!(db.load_document(id).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_number_is_rejected() {
+        let mut db = Db::open_in_memory().unwrap();
+        let client = sample_client(&mut db);
+        let mut a = sample_invoice(&mut db, &client);
+        db.save_document(&mut a, "Y").unwrap();
+        let mut b = sample_invoice(&mut db, &client);
+        b.doc_number = a.doc_number.clone();
+        assert!(db.save_document(&mut b, "Y").is_err());
+    }
+
+    #[test]
+    fn list_totals_match_totals_compute() {
+        let mut db = Db::open_in_memory().unwrap();
+        let client = sample_client(&mut db);
+        let mut d = sample_invoice(&mut db, &client);
+        db.save_document(&mut d, "Y").unwrap();
+        let list = db.list_documents(DocKind::Invoice).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].total, d.totals().total());
+        assert_eq!(list[0].title, "2026年10月分業務委託作業請求書");
+        assert!(db.list_documents(DocKind::Estimate).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_client_keeps_the_snapshot_on_documents() {
+        let mut db = Db::open_in_memory().unwrap();
+        let client = sample_client(&mut db);
+        let mut d = sample_invoice(&mut db, &client);
+        let id = db.save_document(&mut d, "Y").unwrap();
+        db.delete_client(client.id.unwrap()).unwrap();
+        let loaded = db.load_document(id).unwrap();
+        assert_eq!(loaded.client_id, None);
+        assert_eq!(loaded.client_name, "株式会社サンプル");
+    }
+
+    #[test]
+    fn deleting_a_document_removes_its_items() {
+        let mut db = Db::open_in_memory().unwrap();
+        let client = sample_client(&mut db);
+        let mut d = sample_invoice(&mut db, &client);
+        let id = db.save_document(&mut d, "Y").unwrap();
+        db.delete_document(id).unwrap();
+        let left: i64 = db.conn.query_row("SELECT COUNT(*) FROM document_items", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        assert!(db.load_document(id).is_err());
+    }
+
+    #[test]
+    fn backup_creates_an_openable_copy() {
+        let dir = std::env::temp_dir().join(format!("estimate-invoice-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open(&dir.join("data.sqlite3")).unwrap();
+        let client = sample_client(&mut db);
+        let mut d = sample_invoice(&mut db, &client);
+        db.save_document(&mut d, "Y").unwrap();
+
+        let dest = dir.join("backup.sqlite3");
+        db.backup_to(&dest).unwrap();
+        db.backup_to(&dest).unwrap(); // 上書きもできる
+        let mut copy = Db::open(&dest).unwrap();
+        assert_eq!(copy.list_documents(DocKind::Invoice).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sql_file_is_applied_atomically() {
+        let dir = std::env::temp_dir().join(format!("estimate-invoice-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+
+        let ok = dir.join("ok.sql");
+        std::fs::write(
+            &ok,
+            "UPDATE profile SET name = '見本　太郎'; INSERT INTO clients (name) VALUES ('株式会社サンプル');",
+        )
+        .unwrap();
+        db.execute_sql_file(&ok).unwrap();
+        assert_eq!(db.list_clients().unwrap().len(), 1);
+
+        let bad = dir.join("bad.sql");
+        std::fs::write(&bad, "INSERT INTO clients (name) VALUES ('株式会社見本'); SELECT * FROM no_such_table;")
+            .unwrap();
+        assert!(db.execute_sql_file(&bad).is_err());
+        assert_eq!(db.list_clients().unwrap().len(), 1, "失敗した SQL の途中までの変更は残らない");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -8,7 +8,7 @@
 
 - GUI: [egui / eframe](https://github.com/emilk/egui) 0.38（ネイティブウィンドウ）
 - PDF: [krilla](https://github.com/LaurenzV/krilla) 0.8（macOS 標準のヒラギノ角ゴをサブセット埋め込み）
-- DB: PostgreSQL 16（Docker Compose）
+- DB: SQLite（[rusqlite](https://github.com/rusqlite/rusqlite) でアプリに組み込み。Docker やサーバーは不要）
 
 ## 機能
 
@@ -21,21 +21,22 @@
 - 取引先マスタ、発行者設定（住所・登録番号・振込先・印影・備考の初期値）
 - 請求書の支払期限は既定で「翌月末日」
 - 未保存の変更があるときは、画面の切り替えや終了の前に確認する
+- データのバックアップを 1 ファイルで保存（発行者設定タブ）
 
 ## 設計のポイント
 
 - **金額は整数（円）で扱い、計算は 1 か所に集約**：明細の金額は四捨五入、消費税は税率ごとに 1 回だけ切り捨て（`Totals::compute`）。一覧・編集画面・PDF がすべて同じ計算を通るので、表示によって金額がずれない
 - **発行済みの帳票は変わらない**：宛先は取引先マスタへの参照に加えてスナップショットとして保存し、取引先を変更・削除しても過去の帳票はそのまま残す
+- **アプリ単体で完結**：DB は SQLite をアプリに組み込み、データは 1 ファイルに保存する。スキーマは `PRAGMA user_version` で版を管理し、起動時に未適用の分だけ適用する。保存・採番・削除時の整合性は、メモリ上の DB を使った単体テストで確認している
 - **DB なしで PDF を確認できる**：`--render-samples` で架空データのサンプル PDF を出力でき、CI でも生成してアーティファクトとして保存している
-- **個人情報をリポジトリに入れない**：氏名・住所・口座・取引先・契約単価などの実データは Git 管理外の `seed.local.sql` と DB にだけ置く。コードとテストは架空データのみ
+- **個人情報をリポジトリに入れない**：氏名・住所・口座・取引先・契約単価などの実データは Git 管理外の `seed.local.sql` とデータファイルにだけ置く。コードとテストは架空データのみ
 
 ## セットアップ
 
-前提: Rust（rustup）、Docker（Docker Desktop / Rancher Desktop など）、macOS（PDF 出力にヒラギノを使用）
+前提: Rust（rustup）、macOS（PDF 出力にヒラギノを使用）
 
 ```sh
-make db-up      # PostgreSQL を起動（127.0.0.1:55432）
-make run        # アプリを起動（起動時にスキーマを自動適用）
+make run        # アプリを起動（データファイルは初回起動時に自動作成）
 ```
 
 macOS アプリ（.app）として使う場合:
@@ -45,18 +46,21 @@ make app        # target/見積書請求書.app を作成
 open "target/見積書請求書.app"
 ```
 
-`/Applications` にコピーして使えます。DB（Docker）は事前に起動しておいてください。
+`/Applications` にコピーして使えます。ほかに起動しておくものはありません。
 
-### 接続先の変更
+### データの保存場所とバックアップ
 
-環境変数 `DATABASE_URL` で接続先を指定できます。既定値は
-`host=127.0.0.1 port=55432 user=app password=app dbname=estimate_invoice` です。
+データは SQLite の 1 ファイルに保存します。既定の場所は
+`~/Library/Application Support/見積書請求書/data.sqlite3` で、`make db-path` で確認できます。
+環境変数 `ESTIMATE_INVOICE_DB` で別のパスを指定できます。
 
-既定のユーザー名・パスワードはローカル開発用です。DB のポートは `127.0.0.1` にだけ公開しているため、ほかのマシンからは接続できません。変えたいときは、`.env`（Git 管理外）に `POSTGRES_PASSWORD` を書いて `docker compose` に渡し、アプリには同じ値を `DATABASE_URL` で渡します。
+バックアップは「発行者設定」タブの「バックアップを保存…」から、全データを 1 ファイルに書き出します（SQLite の `VACUUM INTO`）。
+戻すときは、アプリを終了してから、書き出したファイルを上の場所に `data.sqlite3` という名前で置きます。
 
 ### 初期データ
 
-個人情報を含む初期データは `seed.local.sql`（Git 管理外）に置き、`make seed-local` で投入します。
+個人情報を含む初期データは `seed.local.sql`（Git 管理外・SQLite の SQL）に置き、`make seed-local` で投入します。
+投入は 1 トランザクションで行い、途中で失敗したときは何も反映しません。
 
 ## 使い方
 
@@ -68,19 +72,19 @@ open "target/見積書請求書.app"
 ## 開発
 
 ```sh
-make test       # 単体テスト（税計算・採番など）
+make test       # 単体テスト（税計算・採番・DB の保存/読み込み/削除/バックアップなど）
+make lint       # CI と同じ静的チェック（fmt / clippy）
 make samples    # 架空データのサンプル PDF を target/samples に出力（DB 不要）
-make db-shell   # psql
-cargo fmt --check && cargo clippy --all-targets -- -D warnings   # CI と同じ静的チェック
+make db-shell   # sqlite3 でデータファイルを開く
 ```
 
 | パス | 内容 |
 | --- | --- |
 | `src/model.rs` | ドメインモデル、税計算、採番、書式（単体テスト） |
-| `src/db.rs` | PostgreSQL アクセス（同期クライアント、プレースホルダーでパラメーターを渡す） |
+| `src/db.rs` | SQLite アクセス（rusqlite、プレースホルダーでパラメーターを渡す）、スキーマの版管理、バックアップ |
 | `src/pdf.rs` | 見積書・請求書の PDF レイアウト |
 | `src/app.rs` | GUI |
-| `migrations/001_init.sql` | スキーマ（冪等、起動時に適用） |
+| `migrations/001_init.sql` | スキーマ（`PRAGMA user_version` で版を管理し、起動時に未適用分を適用） |
 | `.github/workflows/ci.yml` | fmt / clippy / test / サンプル PDF の生成 / `cargo audit` |
 
 ## ライセンス
