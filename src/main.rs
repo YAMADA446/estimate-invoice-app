@@ -75,6 +75,7 @@ fn render_samples(dir: &str) -> anyhow::Result<()> {
         number_suffix: "Y".into(),
         overtime_rate: 3_000,
         estimate_notes: "「※」は軽減税率対象品目です\n・業務内容：システム開発支援\n・委託期間：2026年11月1日 〜 2026年12月31日\n・精算条件：140h 〜 180h/月（超過・控除単価：￥3,000/h）\n・支払条件：月末締め翌月末日払い（振込手数料は貴社負担）".into(),
+        invoice_subject: "{年}年{月}月分業務委託作業請求書".into(),
         invoice_notes: "お支払い期日が金融機関休業日の場合は、その翌営業日をお振込み期日とさせて頂きます。\n本書受領後7日以内に諾否のご連絡をお願いします。".into(),
     };
     let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
@@ -90,10 +91,9 @@ fn render_samples(dir: &str) -> anyhow::Result<()> {
     ];
     let mut inv = est.to_invoice(d(2026, 10, 30), &profile);
     inv.doc_number = "INV-20261030-Y1".into();
-    inv.subject = "2026年10月分業務委託作業請求書".into();
     inv.items = vec![
         Item {
-            description: "業務委託料（2026年10月分）基本：140-180h".into(),
+            description: "業務委託料（{年}年{月}月分）基本：140-180h".into(),
             unit: "ヶ月".into(),
             unit_price: 500_000,
             ..Item::default()

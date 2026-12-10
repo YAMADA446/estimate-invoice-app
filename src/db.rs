@@ -10,11 +10,15 @@ use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::model::{Client, DocKind, Document, Item, Profile, Totals, build_number};
+use crate::model::{Client, DocKind, Document, Item, Profile, Totals, build_number, fill_date_placeholders};
 
 /// スキーマの変更履歴。i 番目まで適用済みなら `PRAGMA user_version` が i+1。
 /// 変更するときは既存の要素を書き換えず、末尾に追加する。
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql")];
+const MIGRATIONS: &[&str] =
+    &[include_str!("../migrations/001_init.sql"), include_str!("../migrations/002_subject_template_and_settings.sql")];
+
+/// 設定のキー: 前回 PDF を出力したフォルダ
+pub const SETTING_PDF_DIR: &str = "pdf_dir";
 
 pub const DB_PATH_ENV: &str = "ESTIMATE_INVOICE_DB";
 
@@ -113,7 +117,7 @@ impl Db {
     pub fn load_profile(&mut self) -> Result<Profile> {
         Ok(self.conn.query_row(
             "SELECT name, postal_code, address1, address2, registration_number, tel, bank_info,
-                    seal_text, number_suffix, estimate_notes, invoice_notes, overtime_rate
+                    seal_text, number_suffix, estimate_notes, invoice_notes, overtime_rate, invoice_subject
              FROM profile WHERE id = 1",
             [],
             |r| {
@@ -130,6 +134,7 @@ impl Db {
                     estimate_notes: r.get(9)?,
                     invoice_notes: r.get(10)?,
                     overtime_rate: r.get(11)?,
+                    invoice_subject: r.get(12)?,
                 })
             },
         )?)
@@ -139,7 +144,8 @@ impl Db {
         self.conn.execute(
             "UPDATE profile SET name=?1, postal_code=?2, address1=?3, address2=?4,
                     registration_number=?5, tel=?6, bank_info=?7, seal_text=?8,
-                    number_suffix=?9, estimate_notes=?10, invoice_notes=?11, overtime_rate=?12
+                    number_suffix=?9, estimate_notes=?10, invoice_notes=?11, overtime_rate=?12,
+                    invoice_subject=?13
              WHERE id = 1",
             params![
                 p.name,
@@ -154,7 +160,23 @@ impl Db {
                 p.estimate_notes,
                 p.invoice_notes,
                 p.overtime_rate,
+                p.invoice_subject,
             ],
+        )?;
+        Ok(())
+    }
+
+    // ---------- settings ----------
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
         )?;
         Ok(())
     }
@@ -233,6 +255,7 @@ impl Db {
         )?;
         let rows = stmt.query_map(params![kind.as_db()], |r| {
             let id: i32 = r.get(0)?;
+            let issue_date: NaiveDate = r.get(2)?;
             let subject: String = r.get(4)?;
             let doc_items = items.remove(&id).unwrap_or_default();
             let title = if subject.is_empty() {
@@ -240,10 +263,11 @@ impl Db {
             } else {
                 subject
             };
+            let title = fill_date_placeholders(&title, issue_date);
             Ok(DocSummary {
                 id,
                 doc_number: r.get(1)?,
-                issue_date: r.get(2)?,
+                issue_date,
                 client_name: r.get(3)?,
                 title,
                 total: Totals::compute(&doc_items).total(),
@@ -459,6 +483,32 @@ mod tests {
         assert_eq!(p.number_suffix, "Y");
         assert_eq!(p.overtime_rate, 3_000);
         assert!(p.invoice_notes.contains('\n'));
+        assert_eq!(p.invoice_subject, "{年}年{月}月分業務委託作業請求書");
+    }
+
+    #[test]
+    fn upgrades_a_version_1_file_keeping_data() {
+        // 版 1 のファイル（件名テンプレート・設定テーブルの追加前）を再現する
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute("UPDATE profile SET name = '見本　太郎' WHERE id = 1", []).unwrap();
+
+        let mut db = Db::init(conn).unwrap();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        let p = db.load_profile().unwrap();
+        assert_eq!(p.name, "見本　太郎");
+        assert_eq!(p.invoice_subject, "{年}年{月}月分業務委託作業請求書");
+        assert_eq!(db.get_setting(SETTING_PDF_DIR).unwrap(), None);
+    }
+
+    #[test]
+    fn settings_are_saved_and_overwritten() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.get_setting(SETTING_PDF_DIR).unwrap(), None);
+        db.set_setting(SETTING_PDF_DIR, "/tmp/a").unwrap();
+        db.set_setting(SETTING_PDF_DIR, "/tmp/b").unwrap();
+        assert_eq!(db.get_setting(SETTING_PDF_DIR).unwrap().as_deref(), Some("/tmp/b"));
     }
 
     #[test]
@@ -517,7 +567,10 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let client = sample_client(&mut db);
         let mut d = sample_invoice(&mut db, &client);
+        // 件名の差し込みは発行日（2026-10-30）で置き換えて表示する。保存する内容はテンプレートのまま
+        d.subject = "{年}年{月}月分業務委託作業請求書".into();
         db.save_document(&mut d, "Y").unwrap();
+        assert_eq!(db.load_document(d.id.unwrap()).unwrap().subject, "{年}年{月}月分業務委託作業請求書");
         let list = db.list_documents(DocKind::Invoice).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].total, d.totals().total());

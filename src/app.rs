@@ -3,8 +3,8 @@
 use chrono::{Local, NaiveDate};
 use eframe::egui::{self, Color32, RichText};
 
-use crate::db::{DB_PATH_ENV, Db, DocSummary, default_db_path};
-use crate::model::{Client, DocKind, Document, Item, Profile, comma, yen};
+use crate::db::{DB_PATH_ENV, Db, DocSummary, SETTING_PDF_DIR, default_db_path};
+use crate::model::{Client, DocKind, Document, Item, PLACEHOLDER_HELP, Profile, comma, fill_date_placeholders, yen};
 use crate::pdf::{self, Fonts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +99,43 @@ fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
+/// macOS のダークモードに関わらず明るめで、まぶしすぎない配色（生成りのグレーを基調に、コントラストを抑える）
+fn setup_light_theme(ctx: &egui::Context) {
+    let rgb = Color32::from_rgb;
+    ctx.set_theme(egui::Theme::Light);
+    ctx.style_mut_of(egui::Theme::Light, |style| {
+        let v = &mut style.visuals;
+        v.panel_fill = rgb(232, 230, 225);
+        v.window_fill = rgb(238, 236, 231);
+        v.window_stroke = egui::Stroke::new(1.0, rgb(196, 192, 184));
+        v.extreme_bg_color = rgb(244, 243, 239); // 入力欄の背景
+        v.faint_bg_color = rgb(224, 222, 216); // 表の縞模様など
+        v.selection.bg_fill = rgb(188, 204, 220);
+        v.selection.stroke = egui::Stroke::new(1.0, rgb(52, 82, 112));
+
+        let w = &mut v.widgets;
+        w.noninteractive.bg_fill = v.panel_fill;
+        w.noninteractive.weak_bg_fill = v.panel_fill;
+        w.noninteractive.bg_stroke = egui::Stroke::new(1.0, rgb(204, 200, 192)); // 区切り線・枠
+        w.noninteractive.fg_stroke = egui::Stroke::new(1.0, rgb(58, 56, 52)); // 本文の文字
+        for (state, fill) in [
+            (&mut w.inactive, rgb(216, 213, 206)),
+            (&mut w.hovered, rgb(205, 201, 193)),
+            (&mut w.active, rgb(192, 188, 180)),
+            (&mut w.open, rgb(210, 207, 200)),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+        }
+        w.inactive.fg_stroke = egui::Stroke::new(1.0, rgb(50, 48, 44));
+    });
+}
+
+/// 「書類」フォルダ（~/Documents）
+fn documents_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Documents"))
+}
+
 fn parse_date(s: &str) -> Option<NaiveDate> {
     let s = s.trim().replace('/', "-");
     NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()
@@ -107,6 +144,7 @@ fn parse_date(s: &str) -> Option<NaiveDate> {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::setup_ui_fonts(&cc.egui_ctx);
+        setup_light_theme(&cc.egui_ctx);
         let mut app = Self {
             db: None,
             db_error: None,
@@ -314,13 +352,24 @@ impl App {
         let mut dialog = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
             .set_file_name(pdf::default_file_name(&ed.doc, &self.profile));
-        if let Some(home) = std::env::var_os("HOME") {
-            dialog = dialog.set_directory(std::path::PathBuf::from(home).join("Documents"));
+        // 前回の出力先（なければ「書類」フォルダ）から開く
+        let last_dir = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_setting(SETTING_PDF_DIR).ok().flatten())
+            .map(std::path::PathBuf::from)
+            .filter(|d| d.is_dir());
+        if let Some(dir) = last_dir.or_else(documents_dir) {
+            dialog = dialog.set_directory(dir);
         }
         let Some(path) = dialog.save_file() else { return };
         match std::fs::write(&path, bytes) {
             Ok(()) => {
                 let _ = std::process::Command::new("open").arg(&path).spawn();
+                if let (Some(db), Some(dir)) = (self.db.as_ref(), path.parent().and_then(|d| d.to_str())) {
+                    // 覚えられなくても出力自体は成功しているので、失敗は無視する
+                    let _ = db.set_setting(SETTING_PDF_DIR, dir);
+                }
                 self.ok(format!("PDF を出力しました: {}", path.display()));
             }
             Err(e) => self.err(e.into()),
@@ -332,8 +381,8 @@ impl App {
         let Some(db) = self.db.as_ref() else { return };
         let name = format!("見積書請求書_backup_{}.sqlite3", Local::now().format("%Y%m%d_%H%M"));
         let mut dialog = rfd::FileDialog::new().add_filter("SQLite", &["sqlite3"]).set_file_name(name);
-        if let Some(home) = std::env::var_os("HOME") {
-            dialog = dialog.set_directory(std::path::PathBuf::from(home).join("Documents"));
+        if let Some(dir) = documents_dir() {
+            dialog = dialog.set_directory(dir);
         }
         let Some(path) = dialog.save_file() else { return };
         match db.backup_to(&path) {
@@ -510,9 +559,10 @@ impl App {
                     ui.label("件名");
                     ui.add(
                         egui::TextEdit::singleline(&mut ed.doc.subject)
-                            .hint_text("2026年10月分業務委託作業請求書")
+                            .hint_text("{年}年{月}月分業務委託作業請求書")
                             .desired_width(300.0),
-                    );
+                    )
+                    .on_hover_text(PLACEHOLDER_HELP);
                 }
                 ui.end_row();
 
@@ -523,8 +573,20 @@ impl App {
                 ui.end_row();
             });
 
+            // 差し込みを使っているときは、発行日で置き換えた結果を見せる
+            let issue = parse_date(&ed.issue_text).unwrap_or(ed.doc.issue_date);
+            if kind == DocKind::Invoice && ed.doc.subject.contains('{') {
+                ui.label(
+                    RichText::new(format!("件名の表示: {}", fill_date_placeholders(&ed.doc.subject, issue))).weak(),
+                );
+            }
+
             ui.add_space(10.0);
-            ui.label(RichText::new("明細").strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("明細").strong());
+                ui.label(RichText::new("（件名・品名の差し込み: {年} {月} など）").weak().small())
+                    .on_hover_text(PLACEHOLDER_HELP);
+            });
             items_table(ui, &mut ed.doc.items, overtime_rate);
 
             ui.add_space(8.0);
@@ -744,6 +806,13 @@ impl App {
                 ui.end_row();
             });
             ui.add_space(8.0);
+            ui.label(RichText::new("請求書 件名の初期値").strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut p.invoice_subject)
+                    .hint_text("{年}年{月}月分業務委託作業請求書")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label(RichText::new(PLACEHOLDER_HELP).weak().small());
             ui.label(RichText::new("見積書 備考の初期値").strong());
             ui.add(egui::TextEdit::multiline(&mut p.estimate_notes).desired_rows(6).desired_width(f32::INFINITY));
             ui.label(RichText::new("請求書 備考の初期値").strong());

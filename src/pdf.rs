@@ -345,7 +345,7 @@ fn draw_estimate(c: &mut Canvas, d: &Document, p: &Profile) {
     }
     for (r, it) in d.items.iter().enumerate() {
         let y = body_y + row_h * r as f32;
-        c.cell_text(cols[0] + 5.0, cols[1], y, row_h, &it.description, fs, Align::Left);
+        c.cell_text(cols[0] + 5.0, cols[1], y, row_h, &d.fill(&it.description), fs, Align::Left);
         if it.is_reduced() {
             c.cell_text(cols[1], cols[2], y, row_h, "※", fs, Align::Center);
         }
@@ -439,7 +439,7 @@ fn draw_invoice(c: &mut Canvas, d: &Document, p: &Profile) {
     c.line(63.0, 120.0, 63.0 + w, 120.0, 0.7, false, BLACK);
 
     if !d.subject.is_empty() {
-        c.text(63.0, 138.0, &format!("件名 : {}", d.subject), base);
+        c.text(63.0, 138.0, &format!("件名 : {}", d.fill(&d.subject)), base);
     }
     c.text(63.0, 166.0, "下記のとおりご請求申し上げます。", base);
     let amount = format!("ご請求金額 ¥{}-", comma(t.total()));
@@ -499,7 +499,8 @@ fn draw_invoice(c: &mut Canvas, d: &Document, p: &Profile) {
     c.grid(&cols, body_y, row_h, rows, &[]);
     for (r, it) in d.items.iter().enumerate() {
         let y = body_y + row_h * r as f32;
-        let desc = if it.is_reduced() { format!("{} ※", it.description) } else { it.description.clone() };
+        let desc = d.fill(&it.description);
+        let desc = if it.is_reduced() { format!("{desc} ※") } else { desc };
         c.cell_text(cols[0], cols[1], y, row_h, &desc, fs, Align::Left);
         c.cell_text(cols[1], cols[2], y, row_h, &format!("{} {}", qty(it.quantity), it.unit), fs, Align::Center);
         c.cell_text(cols[2], cols[3], y, row_h, &comma(it.unit_price), fs, Align::Right);

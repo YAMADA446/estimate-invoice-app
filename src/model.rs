@@ -82,6 +82,8 @@ pub struct Profile {
     pub overtime_rate: i64,
     pub estimate_notes: String,
     pub invoice_notes: String,
+    /// 新規の請求書の件名（`{年}` `{月}` などの差し込み可。[`fill_date_placeholders`] を参照）
+    pub invoice_subject: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -130,7 +132,10 @@ impl Document {
             client_postal_code: String::new(),
             client_address1: String::new(),
             client_address2: String::new(),
-            subject: String::new(),
+            subject: match kind {
+                DocKind::Invoice => profile.invoice_subject.clone(),
+                DocKind::Estimate => String::new(),
+            },
             valid_period: "御見積後1ヶ月".into(),
             payment_due: match kind {
                 DocKind::Invoice => Some(end_of_next_month(today)),
@@ -183,6 +188,40 @@ impl Document {
     pub fn totals(&self) -> Totals {
         Totals::compute(&self.items)
     }
+
+    /// 件名・品名の差し込み（`{年}` `{月}` など）を発行日で置き換える
+    pub fn fill(&self, text: &str) -> String {
+        fill_date_placeholders(text, self.issue_date)
+    }
+}
+
+/// 件名・品名で使える差し込み。説明は画面にも表示する。
+pub const PLACEHOLDER_HELP: &str =
+    "{年} {月} {日}（発行日）、{前月の年} {前月}、{翌月の年} {翌月} が使えます。例: {年}年{月}月分業務委託作業請求書";
+
+/// 差し込みを日付で置き換える。発行日が 2026-12-25 なら
+/// `{年}`→2026、`{月}`→12、`{日}`→25、`{前月の年}`→2026、`{前月}`→11、`{翌月の年}`→2027、`{翌月}`→1。
+/// 知らない `{…}` はそのまま残す。
+pub fn fill_date_placeholders(text: &str, date: NaiveDate) -> String {
+    if !text.contains('{') {
+        return text.to_string();
+    }
+    let prev = date.with_day(1).and_then(|d| d.pred_opt()).unwrap_or(date);
+    let next = end_of_next_month(date);
+    let pairs = [
+        ("{年}", date.year()),
+        ("{月}", date.month() as i32),
+        ("{日}", date.day() as i32),
+        ("{前月の年}", prev.year()),
+        ("{前月}", prev.month() as i32),
+        ("{翌月の年}", next.year()),
+        ("{翌月}", next.month() as i32),
+    ];
+    let mut out = text.to_string();
+    for (key, value) in pairs {
+        out = out.replace(key, &value.to_string());
+    }
+    out
 }
 
 /// 税率ごとの集計。消費税は税率ごとに 1 回だけ端数処理（切り捨て）する（インボイス制度の要件）。
@@ -309,6 +348,37 @@ mod tests {
         assert_eq!(i.amount(), 1_501);
         let t = Totals::compute(&[i]);
         assert_eq!((t.subtotal(), t.tax(), t.total()), (1_501, 150, 1_651));
+    }
+
+    #[test]
+    fn date_placeholders() {
+        let d = NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
+        assert_eq!(fill_date_placeholders("{年}年{月}月分業務委託作業請求書", d), "2026年10月分業務委託作業請求書");
+        assert_eq!(
+            fill_date_placeholders("{前月の年}/{前月}〜{翌月の年}/{翌月}（{日}日）", d),
+            "2026/9〜2026/11（30日）"
+        );
+        // 年をまたぐ
+        let jan = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        assert_eq!(fill_date_placeholders("{前月の年}年{前月}月分", jan), "2026年12月分");
+        let dec = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        assert_eq!(fill_date_placeholders("{翌月の年}年{翌月}月", dec), "2027年1月");
+        // 差し込みがない・知らない差し込みはそのまま
+        assert_eq!(fill_date_placeholders("業務委託料", d), "業務委託料");
+        assert_eq!(fill_date_placeholders("{不明}{月}", d), "{不明}10");
+    }
+
+    #[test]
+    fn new_invoice_uses_subject_template_and_duplicate_keeps_it() {
+        let profile =
+            Profile { invoice_subject: "{年}年{月}月分業務委託作業請求書".into(), ..Profile::default() };
+        let inv = Document::new(DocKind::Invoice, NaiveDate::from_ymd_opt(2026, 10, 30).unwrap(), &profile);
+        assert_eq!(inv.fill(&inv.subject), "2026年10月分業務委託作業請求書");
+        let next = inv.duplicate(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
+        assert_eq!(next.subject, inv.subject);
+        assert_eq!(next.fill(&next.subject), "2026年11月分業務委託作業請求書");
+        let est = Document::new(DocKind::Estimate, NaiveDate::from_ymd_opt(2026, 10, 30).unwrap(), &profile);
+        assert!(est.subject.is_empty());
     }
 
     #[test]
