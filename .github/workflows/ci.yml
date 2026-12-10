@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # PDF 出力に macOS 標準のヒラギノを使うため macOS で動かす
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: サンプル PDF を出力（DB 不要）
+        run: cargo run --release -- --render-samples target/samples
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sample-pdfs
+          path: target/samples/*.pdf
+
+  audit:
+    # 依存クレートの既知の脆弱性（RustSec）を確認する
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit

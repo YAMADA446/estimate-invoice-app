@@ -1,0 +1,11 @@
+/target
+.env
+# 個人情報を含むローカル専用データ
+*.local.sql
+# 出力した帳票
+*.pdf
+.DS_Store
+# ローカルの作業用フォルダ
+/works/
+# 開発マシン固有の Claude Code 用メモ
+CLAUDE.local.md
