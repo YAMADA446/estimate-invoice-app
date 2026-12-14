@@ -11,11 +11,15 @@ use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::model::{Client, DocKind, Document, Item, Profile, Totals, build_number, fill_date_placeholders};
+use crate::payroll::{Disability, Payment, SingleStatus, WageRecord};
 
 /// スキーマの変更履歴。i 番目まで適用済みなら `PRAGMA user_version` が i+1。
 /// 変更するときは既存の要素を書き換えず、末尾に追加する。
-const MIGRATIONS: &[&str] =
-    &[include_str!("../migrations/001_init.sql"), include_str!("../migrations/002_subject_template_and_settings.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"),
+    include_str!("../migrations/002_subject_template_and_settings.sql"),
+    include_str!("../migrations/003_wage_records.sql"),
+];
 
 /// 設定のキー: 前回 PDF を出力したフォルダ
 pub const SETTING_PDF_DIR: &str = "pdf_dir";
@@ -419,6 +423,144 @@ impl Db {
         self.conn.execute("DELETE FROM documents WHERE id=?1", params![id])?;
         Ok(())
     }
+
+    // ---------- 専従者給与 ----------
+
+    /// 一覧（新しい年から）。件数が少ないので明細ごと読み、金額は WageRecord::compute で出す。
+    pub fn list_wage_records(&mut self) -> Result<Vec<WageRecord>> {
+        let ids = {
+            let mut stmt = self.conn.prepare("SELECT id FROM wage_records ORDER BY year DESC, id")?;
+            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i32>>>()?
+        };
+        ids.into_iter().map(|id| self.load_wage_record(id)).collect()
+    }
+
+    pub fn load_wage_record(&mut self, id: i32) -> Result<WageRecord> {
+        let mut rec = self
+            .conn
+            .query_row(
+                "SELECT year, name, kana, address, birth_date, job_title, hire_date,
+                        declared_social_insurance, national_pension, mutual_aid,
+                        life_new, life_old, medical_care, pension_new, pension_old,
+                        earthquake, old_long_term, other_income,
+                        disability, single_status, working_student, remarks
+                 FROM wage_records WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(WageRecord {
+                        id: Some(id),
+                        year: r.get(0)?,
+                        name: r.get(1)?,
+                        kana: r.get(2)?,
+                        address: r.get(3)?,
+                        birth_date: r.get(4)?,
+                        job_title: r.get(5)?,
+                        hire_date: r.get(6)?,
+                        declared_social_insurance: r.get(7)?,
+                        national_pension: r.get(8)?,
+                        mutual_aid: r.get(9)?,
+                        life_new: r.get(10)?,
+                        life_old: r.get(11)?,
+                        medical_care: r.get(12)?,
+                        pension_new: r.get(13)?,
+                        pension_old: r.get(14)?,
+                        earthquake: r.get(15)?,
+                        old_long_term: r.get(16)?,
+                        other_income: r.get(17)?,
+                        disability: Disability::from_db(&r.get::<_, String>(18)?),
+                        single_status: SingleStatus::from_db(&r.get::<_, String>(19)?),
+                        working_student: r.get(20)?,
+                        remarks: r.get(21)?,
+                        ..WageRecord::default()
+                    })
+                },
+            )
+            .optional()?
+            .with_context(|| format!("給与データが見つかりません（id={id}）"))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT position, pay_date, amount, social_insurance, tax
+             FROM wage_payments WHERE record_id=?1 AND kind=?2 ORDER BY position",
+        )?;
+        for row in stmt.query_map(params![id, "salary"], row_to_payment)? {
+            let (month, p) = row?;
+            let slot = usize::try_from(month - 1).ok().and_then(|i| rec.salaries.get_mut(i));
+            *slot.with_context(|| format!("給料の月が正しくありません（{month}）"))? = p;
+        }
+        for row in stmt.query_map(params![id, "bonus"], row_to_payment)? {
+            rec.bonuses.push(row?.1);
+        }
+        Ok(rec)
+    }
+
+    pub fn save_wage_record(&mut self, w: &mut WageRecord) -> Result<i32> {
+        let tx = self.conn.transaction()?;
+        let id: i32 = match w.id {
+            Some(id) => id,
+            None => {
+                tx.query_row("INSERT INTO wage_records (year) VALUES (?1) RETURNING id", params![w.year], |r| r.get(0))?
+            }
+        };
+        let updated = tx.execute(
+            "UPDATE wage_records SET year=?2, name=?3, kana=?4, address=?5, birth_date=?6, job_title=?7,
+                    hire_date=?8, declared_social_insurance=?9, national_pension=?10, mutual_aid=?11,
+                    life_new=?12, life_old=?13, medical_care=?14, pension_new=?15, pension_old=?16,
+                    earthquake=?17, old_long_term=?18, other_income=?19, disability=?20,
+                    single_status=?21, working_student=?22, remarks=?23, updated_at=CURRENT_TIMESTAMP
+             WHERE id=?1",
+            params![
+                id,
+                w.year,
+                w.name,
+                w.kana,
+                w.address,
+                w.birth_date,
+                w.job_title,
+                w.hire_date,
+                w.declared_social_insurance,
+                w.national_pension,
+                w.mutual_aid,
+                w.life_new,
+                w.life_old,
+                w.medical_care,
+                w.pension_new,
+                w.pension_old,
+                w.earthquake,
+                w.old_long_term,
+                w.other_income,
+                w.disability.as_db(),
+                w.single_status.as_db(),
+                w.working_student,
+                w.remarks,
+            ],
+        )?;
+        if updated != 1 {
+            bail!("給与データが見つかりません（id={id}）");
+        }
+        tx.execute("DELETE FROM wage_payments WHERE record_id=?1", params![id])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO wage_payments (record_id, kind, position, pay_date, amount, social_insurance, tax)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for (kind, list) in [("salary", &w.salaries), ("bonus", &w.bonuses)] {
+                for (i, p) in list.iter().enumerate() {
+                    stmt.execute(params![id, kind, i as i64 + 1, p.pay_date, p.amount, p.social_insurance, p.tax])?;
+                }
+            }
+        }
+        tx.commit()?;
+        w.id = Some(id);
+        Ok(id)
+    }
+
+    pub fn delete_wage_record(&mut self, id: i32) -> Result<()> {
+        self.conn.execute("DELETE FROM wage_records WHERE id=?1", params![id])?;
+        Ok(())
+    }
+}
+
+fn row_to_payment(r: &Row) -> rusqlite::Result<(i64, Payment)> {
+    Ok((r.get(0)?, Payment { pay_date: r.get(1)?, amount: r.get(2)?, social_insurance: r.get(3)?, tax: r.get(4)? }))
 }
 
 fn row_to_item(r: &Row) -> rusqlite::Result<Item> {
@@ -600,6 +742,50 @@ mod tests {
         let left: i64 = db.conn.query_row("SELECT COUNT(*) FROM document_items", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
         assert!(db.load_document(id).is_err());
+    }
+
+    #[test]
+    fn wage_record_round_trip() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut w = WageRecord {
+            name: "見本　花子".into(),
+            kana: "ミホン　ハナコ".into(),
+            address: "東京都千代田区千代田一丁目1番1号".into(),
+            birth_date: Some(date(1980, 4, 1)),
+            job_title: "事務".into(),
+            hire_date: Some(date(2026, 2, 1)),
+            declared_social_insurance: 1,
+            national_pension: 2,
+            mutual_aid: 3,
+            life_new: 4,
+            life_old: 5,
+            medical_care: 6,
+            pension_new: 7,
+            pension_old: 8,
+            earthquake: 9,
+            old_long_term: 10,
+            other_income: 11,
+            disability: Disability::Special,
+            single_status: SingleStatus::SingleParent,
+            working_student: true,
+            remarks: "摘要".into(),
+            ..WageRecord::default()
+        };
+        w.salaries[1] = Payment { pay_date: Some(date(2026, 2, 25)), amount: 80_000, social_insurance: 100, tax: 200 };
+        w.bonuses.push(Payment { amount: 50_000, ..Payment::default() });
+        let id = db.save_wage_record(&mut w).unwrap();
+        assert_eq!(db.load_wage_record(id).unwrap(), w);
+
+        // 更新すると支給の行は置き換わる
+        w.bonuses.clear();
+        db.save_wage_record(&mut w).unwrap();
+        assert_eq!(db.list_wage_records().unwrap(), vec![w.clone()]);
+
+        db.delete_wage_record(id).unwrap();
+        assert!(db.load_wage_record(id).is_err());
+        assert!(db.save_wage_record(&mut w).is_err(), "削除済みのデータは黙って作り直さない");
+        let left: i64 = db.conn.query_row("SELECT COUNT(*) FROM wage_payments", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

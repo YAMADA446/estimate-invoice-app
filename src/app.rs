@@ -5,12 +5,17 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::db::{DB_PATH_ENV, Db, DocSummary, SETTING_PDF_DIR, default_db_path};
 use crate::model::{Client, DocKind, Document, Item, PLACEHOLDER_HELP, Profile, comma, fill_date_placeholders, yen};
+use crate::payroll::WageRecord;
 use crate::pdf::{self, Fonts};
+
+mod wage;
+use wage::WageEditor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Estimates,
     Invoices,
+    Wages,
     Clients,
     Profile,
 }
@@ -72,6 +77,8 @@ enum Nav {
     Tab(Tab),
     Open(i32),
     New(DocKind),
+    OpenWage(i32),
+    NewWage,
     Quit,
 }
 
@@ -87,6 +94,8 @@ pub struct App {
     client_confirm_delete: bool,
     list: Vec<DocSummary>,
     editor: Option<Editor>,
+    wages: Vec<WageRecord>,
+    wage_editor: Option<WageEditor>,
     /// 未保存の確認待ちの移動
     pending_nav: Option<Nav>,
     /// 確認済みで、次の終了要求はそのまま通す
@@ -145,7 +154,14 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::setup_ui_fonts(&cc.egui_ctx);
         setup_light_theme(&cc.egui_ctx);
-        let mut app = Self {
+        let mut app = Self::empty(cc.egui_ctx.clone());
+        app.open_db();
+        app
+    }
+
+    /// DB を開く前の状態
+    fn empty(ctx: egui::Context) -> Self {
+        Self {
             db: None,
             db_error: None,
             pdf_fonts: None,
@@ -157,13 +173,13 @@ impl App {
             client_confirm_delete: false,
             list: vec![],
             editor: None,
+            wages: vec![],
+            wage_editor: None,
             pending_nav: None,
             allow_close: false,
-            ctx: cc.egui_ctx.clone(),
+            ctx,
             status: None,
-        };
-        app.open_db();
-        app
+        }
     }
 
     fn open_db(&mut self) {
@@ -203,6 +219,9 @@ impl App {
     }
 
     fn reload_list(&mut self) {
+        if self.tab == Tab::Wages {
+            return self.reload_wages();
+        }
         let Some(kind) = self.tab.kind() else { return };
         let Some(db) = self.db.as_mut() else { return };
         match db.list_documents(kind) {
@@ -211,9 +230,13 @@ impl App {
         }
     }
 
+    fn has_unsaved(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::dirty) || self.wage_editor.as_ref().is_some_and(WageEditor::dirty)
+    }
+
     /// 編集中の内容が未保存なら確認ダイアログを出し、そうでなければすぐ移動する
     fn request_nav(&mut self, nav: Nav) {
-        if self.editor.as_ref().is_some_and(Editor::dirty) {
+        if self.has_unsaved() {
             self.pending_nav = Some(nav);
         } else {
             self.perform_nav(nav);
@@ -226,6 +249,8 @@ impl App {
             Nav::Tab(tab) => self.switch_tab(tab),
             Nav::Open(id) => self.open_document(id),
             Nav::New(kind) => self.new_document(kind),
+            Nav::OpenWage(id) => self.open_wage(id),
+            Nav::NewWage => self.new_wage(),
             Nav::Quit => {
                 self.allow_close = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -235,7 +260,10 @@ impl App {
 
     fn ui_unsaved_dialog(&mut self, ctx: &egui::Context) {
         let Some(nav) = self.pending_nav else { return };
-        let label = self.editor.as_ref().map(|e| e.doc.kind.label()).unwrap_or("帳票");
+        let label = match &self.wage_editor {
+            Some(_) => "専従者給与",
+            None => self.editor.as_ref().map(|e| e.doc.kind.label()).unwrap_or("帳票"),
+        };
         let mut choice: Option<u8> = None;
         let resp = egui::Modal::new(egui::Id::unique("unsaved_dialog")).show(ctx, |ui| {
             ui.set_width(360.0);
@@ -261,7 +289,8 @@ impl App {
         }
         match choice {
             Some(0) => {
-                if self.save_current() {
+                let saved = if self.wage_editor.is_some() { self.save_wage() } else { self.save_current() };
+                if saved {
                     self.perform_nav(nav);
                 } else {
                     // 保存に失敗したら編集画面に戻す（エラーはステータスに表示済み）
@@ -280,6 +309,7 @@ impl App {
         }
         self.tab = tab;
         self.editor = None;
+        self.wage_editor = None;
         self.reload_list();
     }
 
@@ -334,24 +364,33 @@ impl App {
         }
     }
 
-    fn export_pdf(&mut self) {
-        if !self.save_current() {
-            return;
-        }
+    /// PDF 用のフォントを読み込む（初回だけ）。失敗したらエラーを表示して false。
+    fn ensure_fonts(&mut self) -> bool {
         if self.pdf_fonts.is_none() {
             match Fonts::load_system() {
                 Ok(f) => self.pdf_fonts = Some(f),
-                Err(e) => return self.err(e),
+                Err(e) => self.err(e),
             }
+        }
+        self.pdf_fonts.is_some()
+    }
+
+    fn export_pdf(&mut self) {
+        if !self.save_current() || !self.ensure_fonts() {
+            return;
         }
         let (Some(ed), Some(fonts)) = (self.editor.as_ref(), self.pdf_fonts.as_ref()) else { return };
         let bytes = match pdf::render(&ed.doc, &self.profile, fonts) {
             Ok(b) => b,
             Err(e) => return self.err(e),
         };
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("PDF", &["pdf"])
-            .set_file_name(pdf::default_file_name(&ed.doc, &self.profile));
+        let name = pdf::default_file_name(&ed.doc, &self.profile);
+        self.save_pdf(&name, &bytes);
+    }
+
+    /// 保存先を選んで PDF を書き出し、開く
+    fn save_pdf(&mut self, name: &str, bytes: &[u8]) {
+        let mut dialog = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name);
         // 前回の出力先（なければ「書類」フォルダ）から開く
         let last_dir = self
             .db
@@ -433,6 +472,7 @@ impl App {
             for (tab, label) in [
                 (Tab::Estimates, "見積書"),
                 (Tab::Invoices, "請求書"),
+                (Tab::Wages, "専従者給与"),
                 (Tab::Clients, "取引先"),
                 (Tab::Profile, "発行者設定"),
             ] {
@@ -958,6 +998,10 @@ impl eframe::App for App {
                 egui::Panel::left("doc_list").default_size(320.0).show(ui, |ui| self.ui_doc_list(ui, kind));
                 egui::CentralPanel::default().show(ui, |ui| self.ui_editor(ui));
             }
+            Tab::Wages => {
+                egui::Panel::left("wage_list").default_size(280.0).show(ui, |ui| self.ui_wage_list(ui));
+                egui::CentralPanel::default().show(ui, |ui| self.ui_wage_editor(ui));
+            }
             Tab::Clients => self.ui_clients(ui),
             Tab::Profile => {
                 egui::CentralPanel::default().show(ui, |ui| self.ui_profile(ui));
@@ -966,10 +1010,7 @@ impl eframe::App for App {
 
         // ウィンドウを閉じる（⌘Q 含む）ときも未保存なら確認する
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close
-            && self.editor.as_ref().is_some_and(Editor::dirty)
-        {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_nav = Some(Nav::Quit);
         }

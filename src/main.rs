@@ -1,6 +1,8 @@
 mod app;
 mod db;
 mod model;
+mod payroll;
+mod payroll_pdf;
 mod pdf;
 
 use std::sync::Arc;
@@ -113,6 +115,62 @@ fn render_samples(dir: &str) -> anyhow::Result<()> {
         let path = std::path::Path::new(dir).join(pdf::default_file_name(doc, &profile));
         std::fs::write(&path, pdf::render(doc, &profile, &fonts)?)?;
         println!("{}", path.display());
+    }
+
+    // 専従者給与（毎月の税額 0 円の例と、すべての欄を使う例）
+    let mut simple = payroll::WageRecord {
+        name: "見本　花子".into(),
+        kana: "ミホン　ハナコ".into(),
+        address: "東京都千代田区千代田一丁目1番1号サンプルビル101号".into(),
+        birth_date: NaiveDate::from_ymd_opt(1980, 4, 1),
+        job_title: "事務".into(),
+        ..payroll::WageRecord::default()
+    };
+    for (i, p) in simple.salaries.iter_mut().enumerate() {
+        p.pay_date = NaiveDate::from_ymd_opt(payroll::YEAR, i as u32 + 1, 25);
+        p.amount = 80_000;
+    }
+    let mut full = simple.clone();
+    full.name = "見本　次郎".into();
+    full.kana = "ミホン　ジロウ".into();
+    for p in &mut full.salaries {
+        p.amount = 800_000;
+        p.social_insurance = 10_000;
+        p.tax = 70_000;
+    }
+    full.salaries[0] = payroll::Payment::default();
+    full.hire_date = NaiveDate::from_ymd_opt(payroll::YEAR, 2, 1);
+    full.bonuses = vec![payroll::Payment {
+        pay_date: NaiveDate::from_ymd_opt(payroll::YEAR, 12, 10),
+        amount: 500_000,
+        social_insurance: 5_000,
+        tax: 30_000,
+    }];
+    full.declared_social_insurance = 203_760;
+    full.national_pension = 203_760;
+    full.mutual_aid = 276_000;
+    full.life_new = 50_000;
+    full.life_old = 60_000;
+    full.medical_care = 40_000;
+    full.pension_new = 30_000;
+    full.pension_old = 90_000;
+    full.earthquake = 20_000;
+    full.old_long_term = 15_000;
+    full.disability = payroll::Disability::Special;
+    full.remarks = "摘要のサンプル".into();
+    let numbers = payroll_pdf::MyNumbers {
+        payer: payroll::parse_my_number("123456789018")?,
+        recipient: payroll::parse_my_number("123456789018")?,
+    };
+    for (w, numbers) in [(&simple, &payroll_pdf::MyNumbers::default()), (&full, &numbers)] {
+        for (name, bytes) in [
+            (payroll_pdf::slip_file_name(w), payroll_pdf::render_slips(w, &profile, numbers, &fonts)?),
+            (payroll_pdf::ledger_file_name(w), payroll_pdf::render_ledger(w, &profile, &fonts)?),
+        ] {
+            let path = std::path::Path::new(dir).join(name);
+            std::fs::write(&path, bytes)?;
+            println!("{}", path.display());
+        }
     }
     Ok(())
 }
