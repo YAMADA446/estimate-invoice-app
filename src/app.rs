@@ -145,6 +145,12 @@ fn documents_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Documents"))
 }
 
+/// 幅を固定した 1 行の入力欄。
+/// Grid の最終列以外では `desired_width` が直前の列幅（初期値 40pt）に抑えられるため、`min_size` でも幅を指定する。
+fn text_field(text: &mut String, width: f32) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).desired_width(width).min_size(egui::vec2(width, 0.0))
+}
+
 fn parse_date(s: &str) -> Option<NaiveDate> {
     let s = s.trim().replace('/', "-");
     NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()
@@ -548,13 +554,9 @@ impl App {
 
             egui::Grid::new("doc_header").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label(format!("{}番号", if kind == DocKind::Estimate { "見積" } else { "請求" }));
-                ui.add(
-                    egui::TextEdit::singleline(&mut ed.doc.doc_number)
-                        .hint_text("空欄なら自動採番")
-                        .desired_width(220.0),
-                );
+                ui.add(text_field(&mut ed.doc.doc_number, 220.0).hint_text("空欄なら自動採番"));
                 ui.label("発行日");
-                ui.add(egui::TextEdit::singleline(&mut ed.issue_text).hint_text("YYYY-MM-DD").desired_width(120.0));
+                ui.add(text_field(&mut ed.issue_text, 120.0).hint_text("YYYY-MM-DD"));
                 ui.end_row();
 
                 ui.label("取引先");
@@ -576,40 +578,34 @@ impl App {
                 match kind {
                     DocKind::Estimate => {
                         ui.label("有効期限");
-                        ui.add(egui::TextEdit::singleline(&mut ed.doc.valid_period).desired_width(160.0));
+                        ui.add(text_field(&mut ed.doc.valid_period, 160.0));
                     }
                     DocKind::Invoice => {
                         ui.label("支払期限");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ed.due_text).hint_text("YYYY-MM-DD").desired_width(120.0),
-                        );
+                        ui.add(text_field(&mut ed.due_text, 120.0).hint_text("YYYY-MM-DD"));
                     }
                 }
                 ui.end_row();
 
                 ui.label("宛名");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_name).desired_width(220.0));
+                ui.add(text_field(&mut ed.doc.client_name, 220.0));
                 ui.label("敬称");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_honorific).desired_width(60.0));
+                ui.add(text_field(&mut ed.doc.client_honorific, 60.0));
                 ui.end_row();
 
                 ui.label("〒");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_postal_code).desired_width(120.0));
+                ui.add(text_field(&mut ed.doc.client_postal_code, 120.0));
                 if kind == DocKind::Invoice {
                     ui.label("件名");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.doc.subject)
-                            .hint_text("{年}年{月}月分業務委託作業請求書")
-                            .desired_width(300.0),
-                    )
-                    .on_hover_text(PLACEHOLDER_HELP);
+                    ui.add(text_field(&mut ed.doc.subject, 300.0).hint_text("{年}年{月}月分業務委託作業請求書"))
+                        .on_hover_text(PLACEHOLDER_HELP);
                 }
                 ui.end_row();
 
                 ui.label("住所1");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_address1).desired_width(300.0));
+                ui.add(text_field(&mut ed.doc.client_address1, 300.0));
                 ui.label("住所2");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_address2).desired_width(300.0));
+                ui.add(text_field(&mut ed.doc.client_address2, 300.0));
                 ui.end_row();
             });
 
@@ -918,11 +914,7 @@ fn items_table(ui: &mut egui::Ui, items: &mut Vec<Item>, overtime_rate: i64) {
         ui.end_row();
         for (i, it) in items.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut it.description)
-                        .hint_text("業務委託料（2026年11月分）")
-                        .desired_width(320.0),
-                );
+                ui.add(text_field(&mut it.description, 320.0).hint_text("業務委託料（2026年11月分）"));
             });
             ui.add(egui::DragValue::new(&mut it.quantity).speed(0.25).range(0.0..=100_000.0).max_decimals(2));
             ui.push_id(("unit", i), |ui| {

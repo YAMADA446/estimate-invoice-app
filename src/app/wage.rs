@@ -3,7 +3,7 @@
 use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText};
 
-use super::{App, Nav, parse_date};
+use super::{App, Nav, parse_date, text_field};
 use crate::model::{comma, yen};
 use crate::payroll::{
     Disability, HalfYear, MAX_BONUSES, Payment, SingleStatus, WageRecord, YEAR, YearEnd, parse_my_number, reiwa,
@@ -332,7 +332,7 @@ fn yen_input(ui: &mut egui::Ui, value: &mut i64) {
 
 fn date_input(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, text: &mut String) {
     ui.push_id(id, |ui| {
-        ui.add(egui::TextEdit::singleline(text).hint_text("YYYY-MM-DD").desired_width(100.0));
+        ui.add(text_field(text, 120.0).hint_text("YYYY-MM-DD"));
     });
 }
 
@@ -340,14 +340,14 @@ fn ui_recipient(ui: &mut egui::Ui, ed: &mut WageEditor) {
     ui.label(RichText::new("受給者（専従者）").strong());
     egui::Grid::new("wage_recipient").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
         ui.label("氏名");
-        ui.add(egui::TextEdit::singleline(&mut ed.rec.name).hint_text("見本　花子").desired_width(220.0));
+        ui.add(text_field(&mut ed.rec.name, 220.0).hint_text("見本　花子"));
         ui.label("フリガナ");
-        ui.add(egui::TextEdit::singleline(&mut ed.rec.kana).hint_text("ミホン　ハナコ").desired_width(220.0));
+        ui.add(text_field(&mut ed.rec.kana, 220.0).hint_text("ミホン　ハナコ"));
         ui.end_row();
         ui.label("住所").on_hover_text("翌年 1 月 1 日現在の住所");
-        ui.add(egui::TextEdit::singleline(&mut ed.rec.address).desired_width(220.0));
+        ui.add(text_field(&mut ed.rec.address, 320.0));
         ui.label("職名");
-        ui.add(egui::TextEdit::singleline(&mut ed.rec.job_title).hint_text("事務").desired_width(220.0));
+        ui.add(text_field(&mut ed.rec.job_title, 220.0).hint_text("事務"));
         ui.end_row();
         ui.label("生年月日");
         date_input(ui, "birth", &mut ed.birth_text);
@@ -547,6 +547,25 @@ mod tests {
         assert_eq!(r.salaries[1].pay_date, NaiveDate::from_ymd_opt(2026, 2, 28));
         assert_eq!(r.salaries[11].pay_date, NaiveDate::from_ymd_opt(2026, 12, 31));
         assert_eq!(r.compute().unwrap().gross, 960_000);
+    }
+
+    #[test]
+    fn text_fields_keep_their_width_in_a_grid() {
+        let ctx = egui::Context::default();
+        let mut width = 0.0;
+        let mut text = String::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::Grid::new("g").num_columns(4).show(ui, |ui| {
+                    ui.label("氏名");
+                    width = ui.add(text_field(&mut text, 220.0)).rect.width();
+                    ui.label("フリガナ");
+                    ui.end_row();
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(width >= 220.0, "{width}");
     }
 
     #[test]

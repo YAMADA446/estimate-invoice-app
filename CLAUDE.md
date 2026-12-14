@@ -26,6 +26,7 @@
 | `src/main.rs` | フォント設定、起動。`--render-samples DIR` で DB なしのサンプル PDF 出力 |
 
 - GUI は egui/eframe **0.38**。この版では `eframe::App` の必須メソッドが `fn ui(&mut self, ui: &mut egui::Ui, frame)`、パネルは `egui::Panel::left/top(..)`、`.default_size()`、`CentralPanel::default().show(ui, ..)` の形。古い記事の `update(ctx, ..)` / `SidePanel` は使えない。API が不明なときは `~/.cargo/registry/src/*/egui-0.38.0` のソースを確認する
+- `egui::Grid` の最終列以外に置く `TextEdit` は、`desired_width` だけでは 40pt に縮む。幅を決めた 1 行の入力欄は `text_field(text, 幅)`（`src/app.rs`）を使う
 - PDF は krilla 0.8（TTC や CFF のフォントを扱え、サブセット埋め込みできる）。フォントは `/System/Library/Fonts/ヒラギノ角ゴシック W3/W6.ttc`。文字幅は `ttf-parser` で測って右寄せ・中央寄せする。`PDF_FONT_REGULAR` / `PDF_FONT_BOLD` で差し替えられる
 - 金額は円の `i64`、数量は `f64`（時間精算の 5.5h など）。明細の金額は四捨五入、消費税は**税率ごとに 1 回切り捨て**（インボイス制度）
 - 金額の計算は `Totals::compute` に一本化する。SQL で金額を計算しない（DB の丸め関数は Rust の `f64::round` と結果がずれることがある。PostgreSQL 時代に 0.5 の偶数丸めで実際にずれた）
