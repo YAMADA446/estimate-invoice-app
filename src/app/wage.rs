@@ -6,9 +6,10 @@ use eframe::egui::{self, Color32, RichText};
 use super::{App, Nav, parse_date, text_field};
 use crate::model::{comma, yen};
 use crate::payroll::{
-    Disability, HalfYear, MAX_BONUSES, Payment, SingleStatus, WageRecord, YEAR, YearEnd, parse_my_number, reiwa,
+    Disability, HalfYear, MAX_BONUSES, MyNumbers, Payment, SingleStatus, WageRecord, YEAR, YearEnd, parse_my_number,
+    reiwa,
 };
-use crate::payroll_pdf::{self, MyNumbers};
+use crate::payroll_pdf;
 
 const WARN: Color32 = Color32::from_rgb(170, 95, 0);
 const ERROR: Color32 = Color32::from_rgb(200, 40, 40);
@@ -24,7 +25,8 @@ pub(super) struct WageEditor {
     bonus_dates: Vec<String>,
     fill_day: u32,
     fill_amount: i64,
-    /// 個人番号は保存しない。PDF を作るときだけ使い、別のデータを開くと消える
+    /// 保存済みの個人番号（比較の基準）
+    saved_numbers: MyNumbers,
     payer_number: String,
     recipient_number: String,
     confirm_delete: bool,
@@ -49,7 +51,7 @@ fn day_in_month(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
 }
 
 impl WageEditor {
-    fn new(rec: WageRecord) -> Self {
+    fn new(rec: WageRecord, numbers: MyNumbers) -> Self {
         Self {
             birth_text: date_text(rec.birth_date),
             hire_text: date_text(rec.hire_date),
@@ -57,8 +59,9 @@ impl WageEditor {
             bonus_dates: rec.bonuses.iter().map(|p| date_text(p.pay_date)).collect(),
             fill_day: 25,
             fill_amount: rec.salaries.iter().map(|p| p.amount).find(|&a| a > 0).unwrap_or(80_000),
-            payer_number: String::new(),
-            recipient_number: String::new(),
+            payer_number: numbers.payer.clone().unwrap_or_default(),
+            recipient_number: numbers.recipient.clone().unwrap_or_default(),
+            saved_numbers: numbers,
             confirm_delete: false,
             baseline: rec.clone(),
             rec,
@@ -79,8 +82,16 @@ impl WageEditor {
         Ok(r)
     }
 
+    /// 入力中の個人番号。正しくなければ Err。
+    fn numbers(&self) -> anyhow::Result<MyNumbers> {
+        Ok(MyNumbers {
+            payer: parse_my_number(&self.payer_number).map_err(|e| e.context("支払者"))?,
+            recipient: parse_my_number(&self.recipient_number).map_err(|e| e.context("受給者"))?,
+        })
+    }
+
     pub(super) fn dirty(&self) -> bool {
-        self.current().map_or(true, |r| r != self.baseline)
+        self.current().map_or(true, |r| r != self.baseline) || self.numbers().map_or(true, |n| n != self.saved_numbers)
     }
 
     fn fill_months(&mut self) {
@@ -110,29 +121,37 @@ impl App {
 
     pub(super) fn open_wage(&mut self, id: i32) {
         let Some(db) = self.db.as_mut() else { return };
-        match db.load_wage_record(id) {
-            Ok(r) => self.wage_editor = Some(WageEditor::new(r)),
+        match db.load_wage_record(id).and_then(|r| Ok((r, db.load_my_numbers(id)?))) {
+            Ok((r, numbers)) => self.wage_editor = Some(WageEditor::new(r, numbers)),
             Err(e) => self.err(e),
         }
     }
 
     pub(super) fn new_wage(&mut self) {
+        let Some(db) = self.db.as_mut() else { return };
+        let payer = match db.load_payer_number() {
+            Ok(n) => n,
+            Err(e) => return self.err(e),
+        };
         // 専従者は生計を一にする親族なので、住所は発行者と同じにしておく
         let address = format!("{}　{}", self.profile.address1, self.profile.address2).trim().to_string();
-        self.wage_editor = Some(WageEditor::new(WageRecord { address, ..WageRecord::default() }));
+        let rec = WageRecord { address, ..WageRecord::default() };
+        self.wage_editor = Some(WageEditor::new(rec, MyNumbers { payer, recipient: None }));
     }
 
     pub(super) fn save_wage(&mut self) -> bool {
         let (Some(db), Some(ed)) = (self.db.as_mut(), self.wage_editor.as_mut()) else { return false };
         let res = ed.current().and_then(|mut r| {
             anyhow::ensure!(!r.name.trim().is_empty(), "氏名を入力してください");
-            db.save_wage_record(&mut r)?;
-            Ok(r)
+            let numbers = ed.numbers()?;
+            db.save_wage_record(&mut r, &numbers)?;
+            Ok((r, numbers))
         });
         match res {
-            Ok(r) => {
+            Ok((r, numbers)) => {
                 ed.rec = r.clone();
                 ed.baseline = r;
+                ed.saved_numbers = numbers;
                 let msg = format!("{}年分 {} を保存しました", ed.rec.year, ed.rec.name);
                 self.ok(msg);
                 self.reload_wages();
@@ -163,12 +182,7 @@ impl App {
         }
         let (Some(ed), Some(fonts)) = (self.wage_editor.as_ref(), self.pdf_fonts.as_ref()) else { return };
         let res = if slips {
-            parse_my_number(&ed.payer_number)
-                .map_err(|e| e.context("支払者"))
-                .and_then(|payer| {
-                    let recipient = parse_my_number(&ed.recipient_number).map_err(|e| e.context("受給者"))?;
-                    payroll_pdf::render_slips(&ed.rec, &self.profile, &MyNumbers { payer, recipient }, fonts)
-                })
+            payroll_pdf::render_slips(&ed.rec, &self.profile, &ed.saved_numbers, fonts)
                 .map(|b| (payroll_pdf::slip_file_name(&ed.rec), b))
         } else {
             payroll_pdf::render_ledger(&ed.rec, &self.profile, fonts)
@@ -264,7 +278,8 @@ impl App {
             ui.label(RichText::new("個人番号（マイナンバー）").strong());
             ui.label(
                 RichText::new(
-                    "給与支払報告書（市区町村提出用）にだけ印字します。アプリには保存しません。空欄なら欄を空けて出力します（手書き用）。",
+                    "給与支払報告書（市区町村提出用）にだけ印字します。「保存」でこの Mac のデータファイルに保存し、バックアップにも含まれます（暗号化はしません）。\
+                     支払者の番号はすべての給与データで共通です。空欄なら欄を空けて出力します（手書き用）。",
                 )
                 .weak(),
             );
@@ -538,7 +553,7 @@ mod tests {
 
     #[test]
     fn fill_months_clamps_to_the_end_of_month() {
-        let mut ed = WageEditor::new(WageRecord::default());
+        let mut ed = WageEditor::new(WageRecord::default(), MyNumbers::default());
         assert!(!ed.dirty());
         ed.fill_day = 31;
         ed.fill_months();
@@ -570,7 +585,7 @@ mod tests {
 
     #[test]
     fn invalid_dates_count_as_unsaved_changes() {
-        let mut ed = WageEditor::new(WageRecord::default());
+        let mut ed = WageEditor::new(WageRecord::default(), MyNumbers::default());
         ed.birth_text = "1980-13-01".into();
         assert!(ed.current().is_err());
         assert!(ed.dirty());
@@ -613,6 +628,29 @@ mod tests {
         app.wage_editor.as_mut().unwrap().fill_months();
         app.request_nav(Nav::Tab(Tab::Invoices));
         assert!(app.pending_nav.is_some() && app.tab == Tab::Wages);
+        app.pending_nav = None;
+
+        // 個人番号は「保存」で残り、開き直すと入力済みになる。誤った番号は保存しない
+        app.open_wage(id);
+        let ed = app.wage_editor.as_mut().unwrap();
+        ed.payer_number = "1234 5678 9018".into();
+        ed.recipient_number = "123456789012".into();
+        assert!(app.has_unsaved());
+        assert!(!app.save_wage());
+        app.wage_editor.as_mut().unwrap().recipient_number = "123456789018".into();
+        assert!(app.save_wage());
+        assert!(!app.has_unsaved());
+        app.open_wage(id);
+        let ed = app.wage_editor.as_ref().unwrap();
+        assert_eq!((ed.payer_number.as_str(), ed.recipient_number.as_str()), ("123456789018", "123456789018"));
+        draw(&mut app);
+
+        // 新しい給与データには支払者の番号だけを引き継ぐ
+        app.new_wage();
+        let ed = app.wage_editor.as_ref().unwrap();
+        assert_eq!((ed.payer_number.as_str(), ed.recipient_number.as_str()), ("123456789018", ""));
+        app.open_wage(id);
+
         app.delete_wage();
         assert!(app.wages.is_empty() && app.wage_editor.is_none());
     }

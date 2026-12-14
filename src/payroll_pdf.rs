@@ -9,17 +9,10 @@ use anyhow::Result;
 use chrono::{Datelike, NaiveDate};
 
 use crate::model::{Profile, comma};
-use crate::payroll::{Disability, Payment, SingleStatus, WageRecord, YearEnd, era, reiwa};
+use crate::payroll::{Disability, MyNumbers, Payment, SingleStatus, WageRecord, YearEnd, era, reiwa};
 use crate::pdf::{Align, BLACK, Canvas, Fonts, GRAY_FILL, PAGE_H, PAGE_W, render_page};
 
 const THIN: (u8, u8, u8) = (0xa0, 0xa0, 0xa0);
-
-/// 個人番号。保存せず、出力のたびに受け取る。None の欄は空けておく（手書き用）。
-#[derive(Clone, Default)]
-pub struct MyNumbers {
-    pub payer: Option<String>,
-    pub recipient: Option<String>,
-}
 
 pub fn slip_file_name(w: &WageRecord) -> String {
     format!("給与支払報告書_源泉徴収票_{}_{}.pdf", w.year, compact(&w.name))

@@ -564,8 +564,17 @@ pub fn reiwa(year: i32) -> i32 {
     year - 2018
 }
 
-/// 個人番号。空欄は None（様式の欄を空けて手書きする）。桁数と検査用数字を確認する。
-/// 番号は保存せず、PDF を作るときだけ使う。
+/// 個人番号。None の欄は空けて印刷する（手書き用）。
+/// `WageRecord` には入れず、一覧の読み込みやデバッグ表示に番号が混ざらないようにする。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MyNumbers {
+    /// 支払者（発行者本人）。すべての給与データで共通
+    pub payer: Option<String>,
+    /// 受給者（専従者）
+    pub recipient: Option<String>,
+}
+
+/// 個人番号。空欄は None。桁数と検査用数字を確認し、数字 12 桁にそろえて返す。
 pub fn parse_my_number(input: &str) -> Result<Option<String>> {
     let s: String = input
         .chars()

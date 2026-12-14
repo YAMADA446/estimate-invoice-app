@@ -4,6 +4,7 @@
 //! 環境変数 `ESTIMATE_INVOICE_DB` で別のパスを指定できる。
 
 use std::collections::HashMap;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -11,7 +12,7 @@ use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::model::{Client, DocKind, Document, Item, Profile, Totals, build_number, fill_date_placeholders};
-use crate::payroll::{Disability, Payment, SingleStatus, WageRecord};
+use crate::payroll::{Disability, MyNumbers, Payment, SingleStatus, WageRecord};
 
 /// スキーマの変更履歴。i 番目まで適用済みなら `PRAGMA user_version` が i+1。
 /// 変更するときは既存の要素を書き換えず、末尾に追加する。
@@ -19,6 +20,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_subject_template_and_settings.sql"),
     include_str!("../migrations/003_wage_records.sql"),
+    include_str!("../migrations/004_my_numbers.sql"),
 ];
 
 /// 設定のキー: 前回 PDF を出力したフォルダ
@@ -57,6 +59,9 @@ impl Db {
             std::fs::create_dir_all(dir).with_context(|| format!("フォルダを作成できません: {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("データファイルを開けません: {}", path.display()))?;
+        // 個人番号を含むので、ほかのユーザーから読めないようにする。
+        // 権限を変えられないディスク（exFAT など）でも使えるよう、失敗しても続ける
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         Self::init(conn)
     }
 
@@ -69,6 +74,8 @@ impl Db {
     fn init(conn: Connection) -> Result<Self> {
         // 外部キー（ON DELETE CASCADE / SET NULL）は接続ごとに有効にする必要がある
         conn.pragma_update(None, "foreign_keys", true)?;
+        // 削除・変更した個人番号がファイルの空き領域に残らないようにする
+        conn.pragma_update(None, "secure_delete", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut db = Self { conn };
         db.migrate()?;
@@ -111,6 +118,13 @@ impl Db {
             std::fs::remove_file(dest)
                 .with_context(|| format!("既存のファイルを置き換えられません: {}", dest.display()))?;
         }
+        // 個人番号を含むので、本人だけが読める空のファイルを先に作る（VACUUM INTO は空のファイルになら書き込める）
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dest)
+            .with_context(|| format!("バックアップを作成できません: {}", dest.display()))?;
         let dest_str = dest.to_str().context("保存先のパスに使えない文字が含まれています")?;
         self.conn.execute("VACUUM INTO ?1", params![dest_str]).context("バックアップに失敗しました")?;
         Ok(())
@@ -492,7 +506,20 @@ impl Db {
         Ok(rec)
     }
 
-    pub fn save_wage_record(&mut self, w: &mut WageRecord) -> Result<i32> {
+    /// 支払者の個人番号（発行者設定に 1 つ）
+    pub fn load_payer_number(&mut self) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT my_number FROM profile WHERE id = 1", [], |r| r.get(0))?)
+    }
+
+    /// 支払者と、その給与データの受給者の個人番号
+    pub fn load_my_numbers(&mut self, id: i32) -> Result<MyNumbers> {
+        let recipient =
+            self.conn.query_row("SELECT my_number FROM wage_records WHERE id=?1", params![id], |r| r.get(0))?;
+        Ok(MyNumbers { payer: self.load_payer_number()?, recipient })
+    }
+
+    /// 給与データと個人番号をまとめて保存する。
+    pub fn save_wage_record(&mut self, w: &mut WageRecord, numbers: &MyNumbers) -> Result<i32> {
         let tx = self.conn.transaction()?;
         let id: i32 = match w.id {
             Some(id) => id,
@@ -505,7 +532,8 @@ impl Db {
                     hire_date=?8, declared_social_insurance=?9, national_pension=?10, mutual_aid=?11,
                     life_new=?12, life_old=?13, medical_care=?14, pension_new=?15, pension_old=?16,
                     earthquake=?17, old_long_term=?18, other_income=?19, disability=?20,
-                    single_status=?21, working_student=?22, remarks=?23, updated_at=CURRENT_TIMESTAMP
+                    single_status=?21, working_student=?22, remarks=?23, my_number=?24,
+                    updated_at=CURRENT_TIMESTAMP
              WHERE id=?1",
             params![
                 id,
@@ -531,11 +559,13 @@ impl Db {
                 w.single_status.as_db(),
                 w.working_student,
                 w.remarks,
+                numbers.recipient,
             ],
         )?;
         if updated != 1 {
             bail!("給与データが見つかりません（id={id}）");
         }
+        tx.execute("UPDATE profile SET my_number=?1 WHERE id = 1", params![numbers.payer])?;
         tx.execute("DELETE FROM wage_payments WHERE record_id=?1", params![id])?;
         {
             let mut stmt = tx.prepare(
@@ -773,19 +803,49 @@ mod tests {
         };
         w.salaries[1] = Payment { pay_date: Some(date(2026, 2, 25)), amount: 80_000, social_insurance: 100, tax: 200 };
         w.bonuses.push(Payment { amount: 50_000, ..Payment::default() });
-        let id = db.save_wage_record(&mut w).unwrap();
+        let none = MyNumbers::default();
+        let id = db.save_wage_record(&mut w, &none).unwrap();
         assert_eq!(db.load_wage_record(id).unwrap(), w);
 
         // 更新すると支給の行は置き換わる
         w.bonuses.clear();
-        db.save_wage_record(&mut w).unwrap();
+        db.save_wage_record(&mut w, &none).unwrap();
         assert_eq!(db.list_wage_records().unwrap(), vec![w.clone()]);
 
         db.delete_wage_record(id).unwrap();
         assert!(db.load_wage_record(id).is_err());
-        assert!(db.save_wage_record(&mut w).is_err(), "削除済みのデータは黙って作り直さない");
+        assert!(db.save_wage_record(&mut w, &none).is_err(), "削除済みのデータは黙って作り直さない");
         let left: i64 = db.conn.query_row("SELECT COUNT(*) FROM wage_payments", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn my_numbers_are_saved_and_erased() {
+        let dir = std::env::temp_dir().join(format!("estimate-invoice-number-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("data.sqlite3");
+        let mut db = Db::open(&path).unwrap();
+        let file_has_number = || std::fs::read(&path).unwrap().windows(12).any(|w| w == b"123456789018");
+
+        let numbers = MyNumbers { payer: None, recipient: Some("123456789018".into()) };
+        let mut w = WageRecord { name: "見本　花子".into(), ..WageRecord::default() };
+        let id = db.save_wage_record(&mut w, &numbers).unwrap();
+        assert!(db.load_my_numbers(id).unwrap() == numbers);
+        assert!(file_has_number());
+
+        // 給与データを削除すると、受給者の番号はファイルにも残らない
+        db.delete_wage_record(id).unwrap();
+        assert!(!file_has_number());
+
+        // 支払者の番号は別の給与データでも使う。発行者設定を保存しても消えない
+        let numbers = MyNumbers { payer: Some("123456789018".into()), recipient: None };
+        let mut w = WageRecord { name: "見本　次郎".into(), ..WageRecord::default() };
+        let id = db.save_wage_record(&mut w, &numbers).unwrap();
+        let p = db.load_profile().unwrap();
+        db.save_profile(&p).unwrap();
+        db.delete_wage_record(id).unwrap();
+        assert_eq!(db.load_payer_number().unwrap(), numbers.payer);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -801,6 +861,10 @@ mod tests {
         let dest = dir.join("backup.sqlite3");
         db.backup_to(&dest).unwrap();
         db.backup_to(&dest).unwrap(); // 上書きもできる
+        for p in [&dir.join("data.sqlite3"), &dest] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "本人だけが読める: {}", p.display());
+        }
         let mut copy = Db::open(&dest).unwrap();
         assert_eq!(copy.list_documents(DocKind::Invoice).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();

@@ -158,11 +158,11 @@ fn render_samples(dir: &str) -> anyhow::Result<()> {
     full.old_long_term = 15_000;
     full.disability = payroll::Disability::Special;
     full.remarks = "摘要のサンプル".into();
-    let numbers = payroll_pdf::MyNumbers {
+    let numbers = payroll::MyNumbers {
         payer: payroll::parse_my_number("123456789018")?,
         recipient: payroll::parse_my_number("123456789018")?,
     };
-    for (w, numbers) in [(&simple, &payroll_pdf::MyNumbers::default()), (&full, &numbers)] {
+    for (w, numbers) in [(&simple, &payroll::MyNumbers::default()), (&full, &numbers)] {
         for (name, bytes) in [
             (payroll_pdf::slip_file_name(w), payroll_pdf::render_slips(w, &profile, numbers, &fonts)?),
             (payroll_pdf::ledger_file_name(w), payroll_pdf::render_ledger(w, &profile, &fonts)?),
