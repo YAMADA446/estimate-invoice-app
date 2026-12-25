@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002_subject_template_and_settings.sql"),
     include_str!("../migrations/003_wage_records.sql"),
     include_str!("../migrations/004_my_numbers.sql"),
+    include_str!("../migrations/005_order_number.sql"),
 ];
 
 /// 設定のキー: 前回 PDF を出力したフォルダ
@@ -204,7 +205,7 @@ impl Db {
     pub fn list_clients(&mut self) -> Result<Vec<Client>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, honorific, postal_code, address1, address2 FROM clients ORDER BY name")?;
+            .prepare("SELECT id, name, honorific, postal_code, address1, address2, default_order_number FROM clients ORDER BY name")?;
         let rows = stmt.query_map([], |r| {
             Ok(Client {
                 id: Some(r.get(0)?),
@@ -213,6 +214,7 @@ impl Db {
                 postal_code: r.get(3)?,
                 address1: r.get(4)?,
                 address2: r.get(5)?,
+                default_order_number: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -222,16 +224,17 @@ impl Db {
         match c.id {
             Some(id) => {
                 self.conn.execute(
-                    "UPDATE clients SET name=?2, honorific=?3, postal_code=?4, address1=?5, address2=?6
+                    "UPDATE clients SET name=?2, honorific=?3, postal_code=?4, address1=?5, address2=?6,
+                            default_order_number=?7
                      WHERE id=?1",
-                    params![id, c.name, c.honorific, c.postal_code, c.address1, c.address2],
+                    params![id, c.name, c.honorific, c.postal_code, c.address1, c.address2, c.default_order_number],
                 )?;
                 Ok(id)
             }
             None => Ok(self.conn.query_row(
-                "INSERT INTO clients (name, honorific, postal_code, address1, address2)
-                 VALUES (?1,?2,?3,?4,?5) RETURNING id",
-                params![c.name, c.honorific, c.postal_code, c.address1, c.address2],
+                "INSERT INTO clients (name, honorific, postal_code, address1, address2, default_order_number)
+                 VALUES (?1,?2,?3,?4,?5,?6) RETURNING id",
+                params![c.name, c.honorific, c.postal_code, c.address1, c.address2, c.default_order_number],
                 |r| r.get(0),
             )?),
         }
@@ -307,7 +310,7 @@ impl Db {
             .query_row(
                 "SELECT id, kind, doc_number, issue_date, client_id, client_name, client_honorific,
                         client_postal_code, client_address1, client_address2, subject, valid_period,
-                        payment_due, notes, source_estimate_id
+                        payment_due, notes, source_estimate_id, order_number
                  FROM documents WHERE id=?1",
                 params![id],
                 |r| {
@@ -328,6 +331,7 @@ impl Db {
                         payment_due: r.get(12)?,
                         notes: r.get(13)?,
                         source_estimate_id: r.get(14)?,
+                        order_number: r.get(15)?,
                         items: Vec::new(),
                     })
                 },
@@ -365,7 +369,8 @@ impl Db {
                     "UPDATE documents SET doc_number=?2, issue_date=?3, client_id=?4, client_name=?5,
                         client_honorific=?6, client_postal_code=?7, client_address1=?8,
                         client_address2=?9, subject=?10, valid_period=?11, payment_due=?12,
-                        notes=?13, source_estimate_id=?14, updated_at=CURRENT_TIMESTAMP
+                        notes=?13, source_estimate_id=?14, order_number=?15,
+                        updated_at=CURRENT_TIMESTAMP
                      WHERE id=?1",
                     params![
                         id,
@@ -382,6 +387,7 @@ impl Db {
                         d.payment_due,
                         d.notes,
                         d.source_estimate_id,
+                        d.order_number,
                     ],
                 )?;
                 tx.execute("DELETE FROM document_items WHERE document_id=?1", params![id])?;
@@ -390,8 +396,8 @@ impl Db {
             None => tx.query_row(
                 "INSERT INTO documents (kind, doc_number, issue_date, client_id, client_name,
                     client_honorific, client_postal_code, client_address1, client_address2,
-                    subject, valid_period, payment_due, notes, source_estimate_id)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) RETURNING id",
+                    subject, valid_period, payment_due, notes, source_estimate_id, order_number)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) RETURNING id",
                 params![
                     d.kind.as_db(),
                     d.doc_number,
@@ -407,6 +413,7 @@ impl Db {
                     d.payment_due,
                     d.notes,
                     d.source_estimate_id,
+                    d.order_number,
                 ],
                 |r| r.get(0),
             )?,
@@ -619,6 +626,7 @@ mod tests {
             postal_code: "123-4567".into(),
             address1: "東京都サンプル区見本町一丁目2番3号".into(),
             address2: "サンプルタワー20F".into(),
+            default_order_number: "PO-SAMPLE-001".into(),
         };
         c.id = Some(db.save_client(&c).unwrap());
         c
@@ -672,6 +680,55 @@ mod tests {
         assert_eq!(p.name, "見本　太郎");
         assert_eq!(p.invoice_subject, "{年}年{月}月分業務委託作業請求書");
         assert_eq!(db.get_setting(SETTING_PDF_DIR).unwrap(), None);
+    }
+
+    #[test]
+    fn upgrades_a_version_4_file_with_empty_order_numbers() {
+        // 版 4 のファイル（注文番号の追加前）に、取引先と発行済みの請求書がある状態を再現する
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO clients (id, name) VALUES (1, '株式会社サンプル');
+             INSERT INTO documents (id, kind, doc_number, issue_date, client_id, client_name, subject, notes)
+             VALUES (1, 'invoice', 'INV-20261030-Y1', '2026-10-30', 1, '株式会社サンプル', '件名', '備考');
+             INSERT INTO document_items (document_id, position, description, unit_price)
+             VALUES (1, 0, '業務委託料', 500000);",
+        )
+        .unwrap();
+
+        let mut db = Db::init(conn).unwrap();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(db.list_clients().unwrap()[0].default_order_number, "");
+        let mut d = db.load_document(1).unwrap();
+        assert_eq!((d.order_number.as_str(), d.subject.as_str(), d.notes.as_str()), ("", "件名", "備考"));
+        assert_eq!((d.doc_number.as_str(), d.totals().total()), ("INV-20261030-Y1", 550_000));
+        // 開いた帳票はそのまま保存できる
+        db.save_document(&mut d, "Y").unwrap();
+        assert_eq!(db.load_document(1).unwrap(), d);
+    }
+
+    #[test]
+    fn order_number_is_a_snapshot_of_the_client_default() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut client = sample_client(&mut db);
+        assert_eq!(db.list_clients().unwrap(), vec![client.clone()]);
+        let mut d = sample_invoice(&mut db, &client);
+        let id = db.save_document(&mut d, "Y").unwrap();
+        assert_eq!(db.load_document(id).unwrap().order_number, "PO-SAMPLE-001");
+
+        // 取引先の既定値を変えても、発行済みの帳票は変わらない
+        client.default_order_number = "PO-SAMPLE-002".into();
+        db.save_client(&client).unwrap();
+        assert_eq!(db.list_clients().unwrap(), vec![client]);
+        assert_eq!(db.load_document(id).unwrap().order_number, "PO-SAMPLE-001");
+
+        // 帳票の番号を変えて上書き保存できる
+        d.order_number = "PO-SAMPLE-003".into();
+        db.save_document(&mut d, "Y").unwrap();
+        assert_eq!(db.load_document(id).unwrap().order_number, "PO-SAMPLE-003");
     }
 
     #[test]

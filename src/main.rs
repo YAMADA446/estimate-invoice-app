@@ -111,7 +111,15 @@ fn render_samples(dir: &str) -> anyhow::Result<()> {
 
     let fonts = pdf::Fonts::load_system()?;
     std::fs::create_dir_all(dir)?;
-    for doc in [&est, &inv] {
+    // 注文番号あり（上の 2 件は注文番号なし）
+    let with_order_number = |doc: &Document, number: &str| Document {
+        doc_number: number.into(),
+        order_number: "PO-SAMPLE-001".into(),
+        ..doc.clone()
+    };
+    let est_ordered = with_order_number(&est, "EST-20260918-Y2");
+    let inv_ordered = with_order_number(&inv, "INV-20261030-Y2");
+    for doc in [&est, &inv, &est_ordered, &inv_ordered] {
         let path = std::path::Path::new(dir).join(pdf::default_file_name(doc, &profile));
         std::fs::write(&path, pdf::render(doc, &profile, &fonts)?)?;
         println!("{}", path.display());

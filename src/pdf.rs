@@ -263,6 +263,12 @@ fn split_lines(s: &str) -> impl Iterator<Item = &str> {
     s.lines()
 }
 
+/// 注文番号の印字内容。空なら何も印字しない
+fn order_number_text(d: &Document) -> Option<String> {
+    let number = d.order_number.trim();
+    (!number.is_empty()).then(|| format!("注文番号: {number}"))
+}
+
 // ---------------------------------------------------------------- public API
 
 pub fn render(doc: &Document, profile: &Profile, fonts: &Fonts) -> Result<Vec<u8>> {
@@ -317,6 +323,9 @@ fn draw_estimate(c: &mut Canvas, d: &Document, p: &Profile) {
     }
     c.text(29.0, 170.0, &d.client_address1, base);
     c.text(29.0, 188.0, &d.client_address2, base);
+    if let Some(text) = order_number_text(d) {
+        c.text(29.0, 206.0, &text, base);
+    }
     c.text(29.0, 226.0, "下記の通り、御見積り申し上げます。", base);
 
     // 発行者
@@ -454,6 +463,9 @@ fn draw_invoice(c: &mut Canvas, d: &Document, p: &Profile) {
     if !d.subject.is_empty() {
         c.text(63.0, 138.0, &format!("件名 : {}", d.fill(&d.subject)), base);
     }
+    if let Some(text) = order_number_text(d) {
+        c.text(63.0, 152.0, &text, base);
+    }
     c.text(63.0, 166.0, "下記のとおりご請求申し上げます。", base);
     let amount = format!("ご請求金額 ¥{}-", comma(t.total()));
     let w = c.text(63.0, 180.0, &amount, 11.5);
@@ -557,5 +569,21 @@ fn draw_invoice(c: &mut Canvas, d: &Document, p: &Profile) {
             c.text(54.0, y, l, base);
             y += 13.5;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_order_number_is_not_printed() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
+        let mut d = Document::new(DocKind::Invoice, day, &Profile::default());
+        assert_eq!(order_number_text(&d), None);
+        d.order_number = " 　".into();
+        assert_eq!(order_number_text(&d), None);
+        d.order_number = " PO-SAMPLE-001 ".into();
+        assert_eq!(order_number_text(&d).as_deref(), Some("注文番号: PO-SAMPLE-001"));
     }
 }

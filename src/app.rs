@@ -441,7 +441,8 @@ impl App {
             return;
         }
         let Some(ed) = self.editor.as_ref() else { return };
-        let inv = ed.doc.to_invoice(today(), &self.profile);
+        let mut inv = ed.doc.to_invoice(today(), &self.profile);
+        inv.fill_blank_order_number(&self.clients);
         self.tab = Tab::Invoices;
         self.reload_list();
         self.editor = Some(Editor::new(inv, false));
@@ -450,7 +451,8 @@ impl App {
 
     fn duplicate_current(&mut self) {
         let Some(ed) = self.editor.as_ref() else { return };
-        let d = ed.doc.duplicate(today());
+        let mut d = ed.doc.duplicate(today());
+        d.fill_blank_order_number(&self.clients);
         self.editor = Some(Editor::new(d, false));
         self.ok("複製しました（未保存）");
     }
@@ -599,7 +601,13 @@ impl App {
                     ui.label("件名");
                     ui.add(text_field(&mut ed.doc.subject, 300.0).hint_text("{年}年{月}月分業務委託作業請求書"))
                         .on_hover_text(PLACEHOLDER_HELP);
+                    // 注文番号を件名のすぐ下に置く
+                    ui.end_row();
+                    ui.label("");
+                    ui.label("");
                 }
+                ui.label("注文番号");
+                ui.add(text_field(&mut ed.doc.order_number, 300.0).hint_text("取引先の発注番号（空欄なら印字しない）"));
                 ui.end_row();
 
                 ui.label("住所1");
@@ -735,6 +743,13 @@ impl App {
                 ui.end_row();
                 ui.label("住所2（建物名等）");
                 ui.add(egui::TextEdit::singleline(&mut c.address2).desired_width(320.0));
+                ui.end_row();
+                ui.label("既定の注文番号");
+                ui.add(
+                    egui::TextEdit::singleline(&mut c.default_order_number)
+                        .hint_text("帳票でこの取引先を選ぶと入力される")
+                        .desired_width(320.0),
+                );
                 ui.end_row();
             });
             ui.add_space(10.0);
@@ -1007,5 +1022,86 @@ impl eframe::App for App {
             self.pending_nav = Some(Nav::Quit);
         }
         self.ui_unsaved_dialog(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(ctx: &egui::Context, app: &mut App) {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| match app.tab {
+            Tab::Clients => app.ui_clients(ui),
+            _ => app.ui_editor(ui),
+        });
+        out.textures_delta.clear(); // 画面がないので描画データは捨てる
+    }
+
+    #[test]
+    fn order_number_is_edited_saved_and_inherited_without_a_window() {
+        let ctx = egui::Context::default();
+        let mut app = App::empty(ctx.clone());
+        app.db = Some(Db::open_in_memory().unwrap());
+        app.client_edit.name = "株式会社サンプル".into();
+        app.client_edit.default_order_number = "PO-SAMPLE-001".into();
+        app.db.as_mut().unwrap().save_client(&app.client_edit).unwrap();
+        app.reload_all();
+        app.tab = Tab::Clients;
+        draw(&ctx, &mut app);
+
+        app.tab = Tab::Estimates;
+        app.new_document(DocKind::Estimate);
+        let client = app.clients[0].clone();
+        app.editor.as_mut().unwrap().doc.apply_client(&client);
+        draw(&ctx, &mut app);
+        assert!(app.save_current());
+        assert!(!app.has_unsaved());
+
+        // 注文番号だけの変更も未保存として扱う
+        app.editor.as_mut().unwrap().doc.order_number = "PO-SAMPLE-002".into();
+        assert!(app.has_unsaved());
+
+        // 見積書 → 請求書 → 複製で引き継ぐ
+        app.make_invoice_from_estimate();
+        draw(&ctx, &mut app);
+        let doc = &app.editor.as_ref().unwrap().doc;
+        assert_eq!((doc.kind, doc.order_number.as_str()), (DocKind::Invoice, "PO-SAMPLE-002"));
+        assert!(app.save_current());
+        app.duplicate_current();
+        let doc = &app.editor.as_ref().unwrap().doc;
+        assert_eq!((doc.id, doc.order_number.as_str()), (None, "PO-SAMPLE-002"));
+    }
+
+    #[test]
+    fn blank_order_number_is_filled_on_duplicate_and_invoice_creation() {
+        // (取引先の既定値, 元の帳票の注文番号, 引き継ぎ先の注文番号)
+        for (default, source, expected) in
+            [("PO-SAMPLE-001", "", "PO-SAMPLE-001"), ("PO-SAMPLE-001", "PO-SAMPLE-002", "PO-SAMPLE-002"), ("", "", "")]
+        {
+            let mut app = App::empty(egui::Context::default());
+            app.db = Some(Db::open_in_memory().unwrap());
+            app.client_edit.name = "株式会社サンプル".into();
+            app.client_edit.default_order_number = default.into();
+            app.db.as_mut().unwrap().save_client(&app.client_edit).unwrap();
+            app.reload_all();
+            app.new_document(DocKind::Estimate);
+            let client = app.clients[0].clone();
+            let doc = &mut app.editor.as_mut().unwrap().doc;
+            doc.apply_client(&client);
+            doc.order_number = source.into();
+            assert!(app.save_current());
+            let id = app.editor.as_ref().unwrap().doc.id.unwrap();
+
+            app.duplicate_current();
+            assert_eq!(app.editor.as_ref().unwrap().doc.order_number, expected);
+
+            app.open_document(id);
+            app.make_invoice_from_estimate();
+            let doc = &app.editor.as_ref().unwrap().doc;
+            assert_eq!((doc.kind, doc.order_number.as_str()), (DocKind::Invoice, expected));
+
+            // 元の帳票は変わらない
+            assert_eq!(app.db.as_mut().unwrap().load_document(id).unwrap().order_number, source);
+        }
     }
 }
