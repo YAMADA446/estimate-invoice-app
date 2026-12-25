@@ -5,12 +5,17 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::db::{DB_PATH_ENV, Db, DocSummary, SETTING_PDF_DIR, default_db_path};
 use crate::model::{Client, DocKind, Document, Item, PLACEHOLDER_HELP, Profile, comma, fill_date_placeholders, yen};
+use crate::payroll::WageRecord;
 use crate::pdf::{self, Fonts};
+
+mod wage;
+use wage::WageEditor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Estimates,
     Invoices,
+    Wages,
     Clients,
     Profile,
 }
@@ -72,6 +77,8 @@ enum Nav {
     Tab(Tab),
     Open(i32),
     New(DocKind),
+    OpenWage(i32),
+    NewWage,
     Quit,
 }
 
@@ -87,6 +94,8 @@ pub struct App {
     client_confirm_delete: bool,
     list: Vec<DocSummary>,
     editor: Option<Editor>,
+    wages: Vec<WageRecord>,
+    wage_editor: Option<WageEditor>,
     /// 未保存の確認待ちの移動
     pending_nav: Option<Nav>,
     /// 確認済みで、次の終了要求はそのまま通す
@@ -136,6 +145,12 @@ fn documents_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Documents"))
 }
 
+/// 幅を固定した 1 行の入力欄。
+/// Grid の最終列以外では `desired_width` が直前の列幅（初期値 40pt）に抑えられるため、`min_size` でも幅を指定する。
+fn text_field(text: &mut String, width: f32) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).desired_width(width).min_size(egui::vec2(width, 0.0))
+}
+
 fn parse_date(s: &str) -> Option<NaiveDate> {
     let s = s.trim().replace('/', "-");
     NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()
@@ -145,7 +160,14 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::setup_ui_fonts(&cc.egui_ctx);
         setup_light_theme(&cc.egui_ctx);
-        let mut app = Self {
+        let mut app = Self::empty(cc.egui_ctx.clone());
+        app.open_db();
+        app
+    }
+
+    /// DB を開く前の状態
+    fn empty(ctx: egui::Context) -> Self {
+        Self {
             db: None,
             db_error: None,
             pdf_fonts: None,
@@ -157,13 +179,13 @@ impl App {
             client_confirm_delete: false,
             list: vec![],
             editor: None,
+            wages: vec![],
+            wage_editor: None,
             pending_nav: None,
             allow_close: false,
-            ctx: cc.egui_ctx.clone(),
+            ctx,
             status: None,
-        };
-        app.open_db();
-        app
+        }
     }
 
     fn open_db(&mut self) {
@@ -203,6 +225,9 @@ impl App {
     }
 
     fn reload_list(&mut self) {
+        if self.tab == Tab::Wages {
+            return self.reload_wages();
+        }
         let Some(kind) = self.tab.kind() else { return };
         let Some(db) = self.db.as_mut() else { return };
         match db.list_documents(kind) {
@@ -211,9 +236,13 @@ impl App {
         }
     }
 
+    fn has_unsaved(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::dirty) || self.wage_editor.as_ref().is_some_and(WageEditor::dirty)
+    }
+
     /// 編集中の内容が未保存なら確認ダイアログを出し、そうでなければすぐ移動する
     fn request_nav(&mut self, nav: Nav) {
-        if self.editor.as_ref().is_some_and(Editor::dirty) {
+        if self.has_unsaved() {
             self.pending_nav = Some(nav);
         } else {
             self.perform_nav(nav);
@@ -226,6 +255,8 @@ impl App {
             Nav::Tab(tab) => self.switch_tab(tab),
             Nav::Open(id) => self.open_document(id),
             Nav::New(kind) => self.new_document(kind),
+            Nav::OpenWage(id) => self.open_wage(id),
+            Nav::NewWage => self.new_wage(),
             Nav::Quit => {
                 self.allow_close = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -235,7 +266,10 @@ impl App {
 
     fn ui_unsaved_dialog(&mut self, ctx: &egui::Context) {
         let Some(nav) = self.pending_nav else { return };
-        let label = self.editor.as_ref().map(|e| e.doc.kind.label()).unwrap_or("帳票");
+        let label = match &self.wage_editor {
+            Some(_) => "専従者給与",
+            None => self.editor.as_ref().map(|e| e.doc.kind.label()).unwrap_or("帳票"),
+        };
         let mut choice: Option<u8> = None;
         let resp = egui::Modal::new(egui::Id::unique("unsaved_dialog")).show(ctx, |ui| {
             ui.set_width(360.0);
@@ -261,7 +295,8 @@ impl App {
         }
         match choice {
             Some(0) => {
-                if self.save_current() {
+                let saved = if self.wage_editor.is_some() { self.save_wage() } else { self.save_current() };
+                if saved {
                     self.perform_nav(nav);
                 } else {
                     // 保存に失敗したら編集画面に戻す（エラーはステータスに表示済み）
@@ -280,6 +315,7 @@ impl App {
         }
         self.tab = tab;
         self.editor = None;
+        self.wage_editor = None;
         self.reload_list();
     }
 
@@ -334,24 +370,33 @@ impl App {
         }
     }
 
-    fn export_pdf(&mut self) {
-        if !self.save_current() {
-            return;
-        }
+    /// PDF 用のフォントを読み込む（初回だけ）。失敗したらエラーを表示して false。
+    fn ensure_fonts(&mut self) -> bool {
         if self.pdf_fonts.is_none() {
             match Fonts::load_system() {
                 Ok(f) => self.pdf_fonts = Some(f),
-                Err(e) => return self.err(e),
+                Err(e) => self.err(e),
             }
+        }
+        self.pdf_fonts.is_some()
+    }
+
+    fn export_pdf(&mut self) {
+        if !self.save_current() || !self.ensure_fonts() {
+            return;
         }
         let (Some(ed), Some(fonts)) = (self.editor.as_ref(), self.pdf_fonts.as_ref()) else { return };
         let bytes = match pdf::render(&ed.doc, &self.profile, fonts) {
             Ok(b) => b,
             Err(e) => return self.err(e),
         };
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("PDF", &["pdf"])
-            .set_file_name(pdf::default_file_name(&ed.doc, &self.profile));
+        let name = pdf::default_file_name(&ed.doc, &self.profile);
+        self.save_pdf(&name, &bytes);
+    }
+
+    /// 保存先を選んで PDF を書き出し、開く
+    fn save_pdf(&mut self, name: &str, bytes: &[u8]) {
+        let mut dialog = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name);
         // 前回の出力先（なければ「書類」フォルダ）から開く
         let last_dir = self
             .db
@@ -396,7 +441,8 @@ impl App {
             return;
         }
         let Some(ed) = self.editor.as_ref() else { return };
-        let inv = ed.doc.to_invoice(today(), &self.profile);
+        let mut inv = ed.doc.to_invoice(today(), &self.profile);
+        inv.fill_blank_order_number(&self.clients);
         self.tab = Tab::Invoices;
         self.reload_list();
         self.editor = Some(Editor::new(inv, false));
@@ -405,7 +451,8 @@ impl App {
 
     fn duplicate_current(&mut self) {
         let Some(ed) = self.editor.as_ref() else { return };
-        let d = ed.doc.duplicate(today());
+        let mut d = ed.doc.duplicate(today());
+        d.fill_blank_order_number(&self.clients);
         self.editor = Some(Editor::new(d, false));
         self.ok("複製しました（未保存）");
     }
@@ -433,6 +480,7 @@ impl App {
             for (tab, label) in [
                 (Tab::Estimates, "見積書"),
                 (Tab::Invoices, "請求書"),
+                (Tab::Wages, "専従者給与"),
                 (Tab::Clients, "取引先"),
                 (Tab::Profile, "発行者設定"),
             ] {
@@ -508,13 +556,9 @@ impl App {
 
             egui::Grid::new("doc_header").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label(format!("{}番号", if kind == DocKind::Estimate { "見積" } else { "請求" }));
-                ui.add(
-                    egui::TextEdit::singleline(&mut ed.doc.doc_number)
-                        .hint_text("空欄なら自動採番")
-                        .desired_width(220.0),
-                );
+                ui.add(text_field(&mut ed.doc.doc_number, 220.0).hint_text("空欄なら自動採番"));
                 ui.label("発行日");
-                ui.add(egui::TextEdit::singleline(&mut ed.issue_text).hint_text("YYYY-MM-DD").desired_width(120.0));
+                ui.add(text_field(&mut ed.issue_text, 120.0).hint_text("YYYY-MM-DD"));
                 ui.end_row();
 
                 ui.label("取引先");
@@ -536,40 +580,40 @@ impl App {
                 match kind {
                     DocKind::Estimate => {
                         ui.label("有効期限");
-                        ui.add(egui::TextEdit::singleline(&mut ed.doc.valid_period).desired_width(160.0));
+                        ui.add(text_field(&mut ed.doc.valid_period, 160.0));
                     }
                     DocKind::Invoice => {
                         ui.label("支払期限");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ed.due_text).hint_text("YYYY-MM-DD").desired_width(120.0),
-                        );
+                        ui.add(text_field(&mut ed.due_text, 120.0).hint_text("YYYY-MM-DD"));
                     }
                 }
                 ui.end_row();
 
                 ui.label("宛名");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_name).desired_width(220.0));
+                ui.add(text_field(&mut ed.doc.client_name, 220.0));
                 ui.label("敬称");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_honorific).desired_width(60.0));
+                ui.add(text_field(&mut ed.doc.client_honorific, 60.0));
                 ui.end_row();
 
                 ui.label("〒");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_postal_code).desired_width(120.0));
+                ui.add(text_field(&mut ed.doc.client_postal_code, 120.0));
                 if kind == DocKind::Invoice {
                     ui.label("件名");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.doc.subject)
-                            .hint_text("{年}年{月}月分業務委託作業請求書")
-                            .desired_width(300.0),
-                    )
-                    .on_hover_text(PLACEHOLDER_HELP);
+                    ui.add(text_field(&mut ed.doc.subject, 300.0).hint_text("{年}年{月}月分業務委託作業請求書"))
+                        .on_hover_text(PLACEHOLDER_HELP);
+                    // 注文番号を件名のすぐ下に置く
+                    ui.end_row();
+                    ui.label("");
+                    ui.label("");
                 }
+                ui.label("注文番号");
+                ui.add(text_field(&mut ed.doc.order_number, 300.0).hint_text("取引先の発注番号（空欄なら印字しない）"));
                 ui.end_row();
 
                 ui.label("住所1");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_address1).desired_width(300.0));
+                ui.add(text_field(&mut ed.doc.client_address1, 300.0));
                 ui.label("住所2");
-                ui.add(egui::TextEdit::singleline(&mut ed.doc.client_address2).desired_width(300.0));
+                ui.add(text_field(&mut ed.doc.client_address2, 300.0));
                 ui.end_row();
             });
 
@@ -700,6 +744,13 @@ impl App {
                 ui.label("住所2（建物名等）");
                 ui.add(egui::TextEdit::singleline(&mut c.address2).desired_width(320.0));
                 ui.end_row();
+                ui.label("既定の注文番号");
+                ui.add(
+                    egui::TextEdit::singleline(&mut c.default_order_number)
+                        .hint_text("帳票でこの取引先を選ぶと入力される")
+                        .desired_width(320.0),
+                );
+                ui.end_row();
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -797,7 +848,7 @@ impl App {
                 ui.label("番号の記号");
                 ui.add(
                     egui::TextEdit::singleline(&mut p.number_suffix)
-                        .hint_text("Y → EST-20260918-Y1")
+                        .hint_text("Y → EST-20250314-Y1")
                         .desired_width(80.0),
                 );
                 ui.end_row();
@@ -878,11 +929,7 @@ fn items_table(ui: &mut egui::Ui, items: &mut Vec<Item>, overtime_rate: i64) {
         ui.end_row();
         for (i, it) in items.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut it.description)
-                        .hint_text("業務委託料（2026年11月分）")
-                        .desired_width(320.0),
-                );
+                ui.add(text_field(&mut it.description, 320.0).hint_text("業務委託料（2025年4月分）"));
             });
             ui.add(egui::DragValue::new(&mut it.quantity).speed(0.25).range(0.0..=100_000.0).max_decimals(2));
             ui.push_id(("unit", i), |ui| {
@@ -958,6 +1005,10 @@ impl eframe::App for App {
                 egui::Panel::left("doc_list").default_size(320.0).show(ui, |ui| self.ui_doc_list(ui, kind));
                 egui::CentralPanel::default().show(ui, |ui| self.ui_editor(ui));
             }
+            Tab::Wages => {
+                egui::Panel::left("wage_list").default_size(280.0).show(ui, |ui| self.ui_wage_list(ui));
+                egui::CentralPanel::default().show(ui, |ui| self.ui_wage_editor(ui));
+            }
             Tab::Clients => self.ui_clients(ui),
             Tab::Profile => {
                 egui::CentralPanel::default().show(ui, |ui| self.ui_profile(ui));
@@ -966,13 +1017,91 @@ impl eframe::App for App {
 
         // ウィンドウを閉じる（⌘Q 含む）ときも未保存なら確認する
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close
-            && self.editor.as_ref().is_some_and(Editor::dirty)
-        {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_nav = Some(Nav::Quit);
         }
         self.ui_unsaved_dialog(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(ctx: &egui::Context, app: &mut App) {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| match app.tab {
+            Tab::Clients => app.ui_clients(ui),
+            _ => app.ui_editor(ui),
+        });
+        out.textures_delta.clear(); // 画面がないので描画データは捨てる
+    }
+
+    #[test]
+    fn order_number_is_edited_saved_and_inherited_without_a_window() {
+        let ctx = egui::Context::default();
+        let mut app = App::empty(ctx.clone());
+        app.db = Some(Db::open_in_memory().unwrap());
+        app.client_edit.name = "株式会社サンプル".into();
+        app.client_edit.default_order_number = "PO-SAMPLE-001".into();
+        app.db.as_mut().unwrap().save_client(&app.client_edit).unwrap();
+        app.reload_all();
+        app.tab = Tab::Clients;
+        draw(&ctx, &mut app);
+
+        app.tab = Tab::Estimates;
+        app.new_document(DocKind::Estimate);
+        let client = app.clients[0].clone();
+        app.editor.as_mut().unwrap().doc.apply_client(&client);
+        draw(&ctx, &mut app);
+        assert!(app.save_current());
+        assert!(!app.has_unsaved());
+
+        // 注文番号だけの変更も未保存として扱う
+        app.editor.as_mut().unwrap().doc.order_number = "PO-SAMPLE-002".into();
+        assert!(app.has_unsaved());
+
+        // 見積書 → 請求書 → 複製で引き継ぐ
+        app.make_invoice_from_estimate();
+        draw(&ctx, &mut app);
+        let doc = &app.editor.as_ref().unwrap().doc;
+        assert_eq!((doc.kind, doc.order_number.as_str()), (DocKind::Invoice, "PO-SAMPLE-002"));
+        assert!(app.save_current());
+        app.duplicate_current();
+        let doc = &app.editor.as_ref().unwrap().doc;
+        assert_eq!((doc.id, doc.order_number.as_str()), (None, "PO-SAMPLE-002"));
+    }
+
+    #[test]
+    fn blank_order_number_is_filled_on_duplicate_and_invoice_creation() {
+        // (取引先の既定値, 元の帳票の注文番号, 引き継ぎ先の注文番号)
+        for (default, source, expected) in
+            [("PO-SAMPLE-001", "", "PO-SAMPLE-001"), ("PO-SAMPLE-001", "PO-SAMPLE-002", "PO-SAMPLE-002"), ("", "", "")]
+        {
+            let mut app = App::empty(egui::Context::default());
+            app.db = Some(Db::open_in_memory().unwrap());
+            app.client_edit.name = "株式会社サンプル".into();
+            app.client_edit.default_order_number = default.into();
+            app.db.as_mut().unwrap().save_client(&app.client_edit).unwrap();
+            app.reload_all();
+            app.new_document(DocKind::Estimate);
+            let client = app.clients[0].clone();
+            let doc = &mut app.editor.as_mut().unwrap().doc;
+            doc.apply_client(&client);
+            doc.order_number = source.into();
+            assert!(app.save_current());
+            let id = app.editor.as_ref().unwrap().doc.id.unwrap();
+
+            app.duplicate_current();
+            assert_eq!(app.editor.as_ref().unwrap().doc.order_number, expected);
+
+            app.open_document(id);
+            app.make_invoice_from_estimate();
+            let doc = &app.editor.as_ref().unwrap().doc;
+            assert_eq!((doc.kind, doc.order_number.as_str()), (DocKind::Invoice, expected));
+
+            // 元の帳票は変わらない
+            assert_eq!(app.db.as_mut().unwrap().load_document(id).unwrap().order_number, source);
+        }
     }
 }

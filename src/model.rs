@@ -76,7 +76,7 @@ pub struct Profile {
     pub bank_info: String,
     /// 印影に表示する文字（空なら印影なし）
     pub seal_text: String,
-    /// 番号の末尾に付ける記号（例: "Y" → EST-20260918-Y1）
+    /// 番号の末尾に付ける記号（例: "Y" → EST-20250314-Y1）
     pub number_suffix: String,
     /// 超過・控除精算行の単価（円/h）
     pub overtime_rate: i64,
@@ -94,6 +94,8 @@ pub struct Client {
     pub postal_code: String,
     pub address1: String,
     pub address2: String,
+    /// 既定の注文番号（契約期間中に同じ番号を使う取引先向け。帳票で選んだときに写す）
+    pub default_order_number: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +112,8 @@ pub struct Document {
     pub client_address2: String,
     /// 件名（請求書）
     pub subject: String,
+    /// 注文番号（取引先の発注番号）。空なら PDF に印字しない
+    pub order_number: String,
     /// 有効期限（見積書、自由記述）
     pub valid_period: String,
     /// お支払い期限（請求書）
@@ -136,6 +140,7 @@ impl Document {
                 DocKind::Invoice => profile.invoice_subject.clone(),
                 DocKind::Estimate => String::new(),
             },
+            order_number: String::new(),
             valid_period: "御見積後1ヶ月".into(),
             payment_due: match kind {
                 DocKind::Invoice => Some(end_of_next_month(today)),
@@ -150,7 +155,13 @@ impl Document {
         }
     }
 
+    /// 取引先を宛先に反映する。注文番号は、未入力のときと別の取引先に変えたときだけ既定値にする
+    /// （同じ取引先を選び直しても、入力済みの番号は消さない）。
     pub fn apply_client(&mut self, c: &Client) {
+        let other_client = !self.client_name.is_empty() && self.client_id != c.id;
+        if self.order_number.trim().is_empty() || other_client {
+            self.order_number = c.default_order_number.clone();
+        }
         self.client_id = c.id;
         self.client_name = c.name.clone();
         self.client_honorific = c.honorific.clone();
@@ -159,7 +170,18 @@ impl Document {
         self.client_address2 = c.address2.clone();
     }
 
-    /// 見積書から請求書を作る（明細・宛先を引き継ぐ）
+    /// 注文番号が空なら、宛先の取引先の既定値で補う（複製・請求書の作成で使う）。
+    /// 入力済みの番号は変えない。取引先が未選択・削除済みのときや、既定値も空のときは空のまま。
+    pub fn fill_blank_order_number(&mut self, clients: &[Client]) {
+        if !self.order_number.trim().is_empty() || self.client_id.is_none() {
+            return;
+        }
+        if let Some(c) = clients.iter().find(|c| c.id == self.client_id) {
+            self.order_number = c.default_order_number.clone();
+        }
+    }
+
+    /// 見積書から請求書を作る（明細・宛先・注文番号を引き継ぐ）
     pub fn to_invoice(&self, today: NaiveDate, profile: &Profile) -> Self {
         let mut inv = Document::new(DocKind::Invoice, today, profile);
         inv.client_id = self.client_id;
@@ -168,6 +190,7 @@ impl Document {
         inv.client_postal_code = self.client_postal_code.clone();
         inv.client_address1 = self.client_address1.clone();
         inv.client_address2 = self.client_address2.clone();
+        inv.order_number = self.order_number.clone();
         inv.items = self.items.clone();
         inv.source_estimate_id = self.id;
         inv
@@ -199,8 +222,8 @@ impl Document {
 pub const PLACEHOLDER_HELP: &str =
     "{年} {月} {日}（発行日）、{前月の年} {前月}、{翌月の年} {翌月} が使えます。例: {年}年{月}月分業務委託作業請求書";
 
-/// 差し込みを日付で置き換える。発行日が 2026-12-25 なら
-/// `{年}`→2026、`{月}`→12、`{日}`→25、`{前月の年}`→2026、`{前月}`→11、`{翌月の年}`→2027、`{翌月}`→1。
+/// 差し込みを日付で置き換える。発行日が 2025-12-20 なら
+/// `{年}`→2025、`{月}`→12、`{日}`→20、`{前月の年}`→2025、`{前月}`→11、`{翌月の年}`→2026、`{翌月}`→1。
 /// 知らない `{…}` はそのまま残す。
 pub fn fill_date_placeholders(text: &str, date: NaiveDate) -> String {
     if !text.contains('{') {
@@ -300,7 +323,7 @@ pub fn jp_date(d: NaiveDate) -> String {
     format!("{}年{}月{}日", d.year(), d.month(), d.day())
 }
 
-/// 番号を組み立てる: EST-20260918-Y1
+/// 番号を組み立てる: EST-20250314-Y1
 pub fn build_number(kind: DocKind, date: NaiveDate, suffix: &str, seq: i64) -> String {
     format!("{}-{}-{}{}", kind.number_prefix(), date.format("%Y%m%d"), suffix, seq)
 }
@@ -352,33 +375,97 @@ mod tests {
 
     #[test]
     fn date_placeholders() {
-        let d = NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
-        assert_eq!(fill_date_placeholders("{年}年{月}月分業務委託作業請求書", d), "2026年10月分業務委託作業請求書");
+        let d = NaiveDate::from_ymd_opt(2025, 4, 30).unwrap();
+        assert_eq!(fill_date_placeholders("{年}年{月}月分業務委託作業請求書", d), "2025年4月分業務委託作業請求書");
         assert_eq!(
             fill_date_placeholders("{前月の年}/{前月}〜{翌月の年}/{翌月}（{日}日）", d),
-            "2026/9〜2026/11（30日）"
+            "2025/3〜2025/5（30日）"
         );
         // 年をまたぐ
-        let jan = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
-        assert_eq!(fill_date_placeholders("{前月の年}年{前月}月分", jan), "2026年12月分");
-        let dec = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
-        assert_eq!(fill_date_placeholders("{翌月の年}年{翌月}月", dec), "2027年1月");
+        let jan = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        assert_eq!(fill_date_placeholders("{前月の年}年{前月}月分", jan), "2025年12月分");
+        let dec = NaiveDate::from_ymd_opt(2025, 12, 20).unwrap();
+        assert_eq!(fill_date_placeholders("{翌月の年}年{翌月}月", dec), "2026年1月");
         // 差し込みがない・知らない差し込みはそのまま
         assert_eq!(fill_date_placeholders("業務委託料", d), "業務委託料");
-        assert_eq!(fill_date_placeholders("{不明}{月}", d), "{不明}10");
+        assert_eq!(fill_date_placeholders("{不明}{月}", d), "{不明}4");
     }
 
     #[test]
     fn new_invoice_uses_subject_template_and_duplicate_keeps_it() {
         let profile =
             Profile { invoice_subject: "{年}年{月}月分業務委託作業請求書".into(), ..Profile::default() };
-        let inv = Document::new(DocKind::Invoice, NaiveDate::from_ymd_opt(2026, 10, 30).unwrap(), &profile);
-        assert_eq!(inv.fill(&inv.subject), "2026年10月分業務委託作業請求書");
-        let next = inv.duplicate(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
+        let inv = Document::new(DocKind::Invoice, NaiveDate::from_ymd_opt(2025, 4, 30).unwrap(), &profile);
+        assert_eq!(inv.fill(&inv.subject), "2025年4月分業務委託作業請求書");
+        let next = inv.duplicate(NaiveDate::from_ymd_opt(2025, 5, 31).unwrap());
         assert_eq!(next.subject, inv.subject);
-        assert_eq!(next.fill(&next.subject), "2026年11月分業務委託作業請求書");
-        let est = Document::new(DocKind::Estimate, NaiveDate::from_ymd_opt(2026, 10, 30).unwrap(), &profile);
+        assert_eq!(next.fill(&next.subject), "2025年5月分業務委託作業請求書");
+        let est = Document::new(DocKind::Estimate, NaiveDate::from_ymd_opt(2025, 4, 30).unwrap(), &profile);
         assert!(est.subject.is_empty());
+    }
+
+    #[test]
+    fn order_number_is_inherited_by_invoice_and_duplicate() {
+        let profile = Profile::default();
+        let day = NaiveDate::from_ymd_opt(2025, 4, 30).unwrap();
+        let mut est = Document::new(DocKind::Estimate, day, &profile);
+        assert!(est.order_number.is_empty());
+        est.order_number = "PO-SAMPLE-001".into();
+        let inv = est.to_invoice(day, &profile);
+        assert_eq!(inv.order_number, "PO-SAMPLE-001");
+        assert_eq!(inv.duplicate(day).order_number, "PO-SAMPLE-001");
+    }
+
+    #[test]
+    fn applying_a_client_sets_its_default_order_number() {
+        let client = |id, name: &str, number: &str| Client {
+            id: Some(id),
+            name: name.into(),
+            default_order_number: number.into(),
+            ..Client::default()
+        };
+        let a = client(1, "株式会社サンプル", "PO-SAMPLE-001");
+        let b = client(2, "株式会社見本", "");
+        let day = NaiveDate::from_ymd_opt(2025, 4, 30).unwrap();
+        let mut d = Document::new(DocKind::Invoice, day, &Profile::default());
+        d.apply_client(&a);
+        assert_eq!(d.order_number, "PO-SAMPLE-001");
+        // 手で直した番号は、同じ取引先を選び直しても残る
+        d.order_number = "PO-SAMPLE-002".into();
+        d.apply_client(&a);
+        assert_eq!(d.order_number, "PO-SAMPLE-002");
+        // 別の取引先に変えたら、前の取引先の番号は残さない
+        d.apply_client(&b);
+        assert_eq!(d.order_number, "");
+        // 取引先より先に入力した番号は残る
+        let mut d = Document::new(DocKind::Invoice, day, &Profile::default());
+        d.order_number = "PO-SAMPLE-003".into();
+        d.apply_client(&a);
+        assert_eq!(d.order_number, "PO-SAMPLE-003");
+    }
+
+    #[test]
+    fn blank_order_number_is_filled_from_the_client_default() {
+        let client = |id, number: &str| Client {
+            id: Some(id),
+            name: "株式会社サンプル".into(),
+            default_order_number: number.into(),
+            ..Client::default()
+        };
+        let clients = [client(1, "PO-SAMPLE-001"), client(2, "")];
+        let day = NaiveDate::from_ymd_opt(2025, 4, 30).unwrap();
+        let filled = |client_id, number: &str| {
+            let mut d = Document::new(DocKind::Invoice, day, &Profile::default());
+            d.client_id = client_id;
+            d.order_number = number.into();
+            d.fill_blank_order_number(&clients);
+            d.order_number
+        };
+        assert_eq!(filled(Some(1), ""), "PO-SAMPLE-001");
+        assert_eq!(filled(Some(1), "PO-SAMPLE-002"), "PO-SAMPLE-002", "元の値を優先する");
+        assert_eq!(filled(Some(2), ""), "", "既定値も空なら空のまま");
+        assert_eq!(filled(None, ""), "", "取引先が未選択");
+        assert_eq!(filled(Some(9), ""), "", "取引先が見つからない");
     }
 
     #[test]
@@ -387,13 +474,13 @@ mod tests {
         assert_eq!(comma(0), "0");
         assert_eq!(qty(12.5), "12.5");
         assert_eq!(qty(1.0), "1");
-        let d = NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
-        assert_eq!(end_of_next_month(d), NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
-        let d = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        assert_eq!(end_of_next_month(d), NaiveDate::from_ymd_opt(2027, 1, 31).unwrap());
+        let d = NaiveDate::from_ymd_opt(2025, 4, 30).unwrap();
+        assert_eq!(end_of_next_month(d), NaiveDate::from_ymd_opt(2025, 5, 31).unwrap());
+        let d = NaiveDate::from_ymd_opt(2025, 12, 15).unwrap();
+        assert_eq!(end_of_next_month(d), NaiveDate::from_ymd_opt(2026, 1, 31).unwrap());
         assert_eq!(
-            build_number(DocKind::Estimate, NaiveDate::from_ymd_opt(2026, 9, 18).unwrap(), "Y", 1),
-            "EST-20260918-Y1"
+            build_number(DocKind::Estimate, NaiveDate::from_ymd_opt(2025, 3, 14).unwrap(), "Y", 1),
+            "EST-20250314-Y1"
         );
     }
 }

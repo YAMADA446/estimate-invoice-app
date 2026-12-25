@@ -15,8 +15,8 @@ use krilla::text::{Font, TextDirection};
 
 use crate::model::{DocKind, Document, Profile, comma, jp_date, qty, yen};
 
-const PAGE_W: f32 = 595.28;
-const PAGE_H: f32 = 841.89;
+pub(crate) const PAGE_W: f32 = 595.28;
+pub(crate) const PAGE_H: f32 = 841.89;
 
 // ---------------------------------------------------------------- fonts
 
@@ -90,14 +90,14 @@ fn pick(env: &str, candidates: &[&str]) -> Option<String> {
 // ---------------------------------------------------------------- drawing helpers
 
 #[derive(Clone, Copy)]
-enum Align {
+pub(crate) enum Align {
     Left,
     Center,
     Right,
 }
 
-const BLACK: (u8, u8, u8) = (0x22, 0x22, 0x22);
-const GRAY_FILL: (u8, u8, u8) = (0xe6, 0xe6, 0xe6);
+pub(crate) const BLACK: (u8, u8, u8) = (0x22, 0x22, 0x22);
+pub(crate) const GRAY_FILL: (u8, u8, u8) = (0xe6, 0xe6, 0xe6);
 const LINE: (u8, u8, u8) = (0x55, 0x55, 0x55);
 const SEAL_RED: (u8, u8, u8) = (0xe0, 0x3c, 0x3c);
 
@@ -105,9 +105,9 @@ fn color((r, g, b): (u8, u8, u8)) -> rgb::Color {
     rgb::Color::new(r, g, b)
 }
 
-struct Canvas<'a, 'b> {
+pub(crate) struct Canvas<'a, 'b> {
     s: &'a mut Surface<'b>,
-    f: &'a Fonts,
+    pub(crate) f: &'a Fonts,
 }
 
 // 描画プリミティブは座標・サイズ・色を引数に素直に並べるほうが読みやすいため許可する
@@ -129,7 +129,16 @@ impl Canvas<'_, '_> {
     }
 
     /// y はテキストの上端
-    fn text_at(&mut self, x: f32, y: f32, text: &str, size: f32, bold: bool, align: Align, c: (u8, u8, u8)) -> f32 {
+    pub(crate) fn text_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        size: f32,
+        bold: bool,
+        align: Align,
+        c: (u8, u8, u8),
+    ) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
@@ -162,7 +171,7 @@ impl Canvas<'_, '_> {
         self.text_at(x, y, text, size, false, align, BLACK);
     }
 
-    fn rect_fill(&mut self, x: f32, y: f32, w: f32, h: f32, c: (u8, u8, u8)) {
+    pub(crate) fn rect_fill(&mut self, x: f32, y: f32, w: f32, h: f32, c: (u8, u8, u8)) {
         if let Some(r) = Rect::from_xywh(x, y, w, h) {
             let mut pb = PathBuilder::new();
             pb.push_rect(r);
@@ -173,7 +182,7 @@ impl Canvas<'_, '_> {
         }
     }
 
-    fn rect_stroke(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32) {
+    pub(crate) fn rect_stroke(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32) {
         if let Some(r) = Rect::from_xywh(x, y, w, h) {
             let mut pb = PathBuilder::new();
             pb.push_rect(r);
@@ -184,7 +193,7 @@ impl Canvas<'_, '_> {
         }
     }
 
-    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, dashed: bool, c: (u8, u8, u8)) {
+    pub(crate) fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, dashed: bool, c: (u8, u8, u8)) {
         let mut pb = PathBuilder::new();
         pb.move_to(x0, y0);
         pb.line_to(x1, y1);
@@ -194,7 +203,7 @@ impl Canvas<'_, '_> {
         }
     }
 
-    fn circle(&mut self, cx: f32, cy: f32, r: f32, width: f32, c: (u8, u8, u8)) {
+    pub(crate) fn circle(&mut self, cx: f32, cy: f32, r: f32, width: f32, c: (u8, u8, u8)) {
         const K: f32 = 0.552_284_8;
         let k = r * K;
         let mut pb = PathBuilder::new();
@@ -254,25 +263,35 @@ fn split_lines(s: &str) -> impl Iterator<Item = &str> {
     s.lines()
 }
 
+/// 注文番号の印字内容。空なら何も印字しない
+fn order_number_text(d: &Document) -> Option<String> {
+    let number = d.order_number.trim();
+    (!number.is_empty()).then(|| format!("注文番号: {number}"))
+}
+
 // ---------------------------------------------------------------- public API
 
 pub fn render(doc: &Document, profile: &Profile, fonts: &Fonts) -> Result<Vec<u8>> {
+    render_page(PAGE_W, PAGE_H, fonts, |c| match doc.kind {
+        DocKind::Estimate => draw_estimate(c, doc, profile),
+        DocKind::Invoice => draw_invoice(c, doc, profile),
+    })
+}
+
+/// 1 ページの PDF を作る
+pub(crate) fn render_page(w: f32, h: f32, fonts: &Fonts, draw: impl FnOnce(&mut Canvas)) -> Result<Vec<u8>> {
     let mut pdf = PdfDocument::new();
-    let mut page = pdf.start_page_with(PageSettings::from_wh(PAGE_W, PAGE_H).unwrap());
+    let mut page = pdf.start_page_with(PageSettings::from_wh(w, h).unwrap());
     {
         let mut surface = page.surface();
-        let mut c = Canvas { s: &mut surface, f: fonts };
-        match doc.kind {
-            DocKind::Estimate => draw_estimate(&mut c, doc, profile),
-            DocKind::Invoice => draw_invoice(&mut c, doc, profile),
-        }
+        draw(&mut Canvas { s: &mut surface, f: fonts });
         surface.finish();
     }
     page.finish();
     pdf.finish().map_err(|e| anyhow!("PDF 生成に失敗しました: {e:?}"))
 }
 
-/// 既定のファイル名（例: 見積書_EST-20260918-Y1.pdf / 請求書_INV-20261030-Y1_見本太郎.pdf）
+/// 既定のファイル名（例: 見積書_EST-20250314-Y1.pdf / 請求書_INV-20250430-Y1_見本太郎.pdf）
 pub fn default_file_name(doc: &Document, profile: &Profile) -> String {
     let name: String = profile.name.chars().filter(|c| !c.is_whitespace()).collect();
     match doc.kind {
@@ -304,6 +323,9 @@ fn draw_estimate(c: &mut Canvas, d: &Document, p: &Profile) {
     }
     c.text(29.0, 170.0, &d.client_address1, base);
     c.text(29.0, 188.0, &d.client_address2, base);
+    if let Some(text) = order_number_text(d) {
+        c.text(29.0, 206.0, &text, base);
+    }
     c.text(29.0, 226.0, "下記の通り、御見積り申し上げます。", base);
 
     // 発行者
@@ -441,6 +463,9 @@ fn draw_invoice(c: &mut Canvas, d: &Document, p: &Profile) {
     if !d.subject.is_empty() {
         c.text(63.0, 138.0, &format!("件名 : {}", d.fill(&d.subject)), base);
     }
+    if let Some(text) = order_number_text(d) {
+        c.text(63.0, 152.0, &text, base);
+    }
     c.text(63.0, 166.0, "下記のとおりご請求申し上げます。", base);
     let amount = format!("ご請求金額 ¥{}-", comma(t.total()));
     let w = c.text(63.0, 180.0, &amount, 11.5);
@@ -544,5 +569,21 @@ fn draw_invoice(c: &mut Canvas, d: &Document, p: &Profile) {
             c.text(54.0, y, l, base);
             y += 13.5;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_order_number_is_not_printed() {
+        let day = chrono::NaiveDate::from_ymd_opt(2025, 4, 30).unwrap();
+        let mut d = Document::new(DocKind::Invoice, day, &Profile::default());
+        assert_eq!(order_number_text(&d), None);
+        d.order_number = " 　".into();
+        assert_eq!(order_number_text(&d), None);
+        d.order_number = " PO-SAMPLE-001 ".into();
+        assert_eq!(order_number_text(&d).as_deref(), Some("注文番号: PO-SAMPLE-001"));
     }
 }
