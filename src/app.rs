@@ -848,7 +848,7 @@ impl App {
                 ui.label("番号の記号");
                 ui.add(
                     egui::TextEdit::singleline(&mut p.number_suffix)
-                        .hint_text("Y → EST-20260918-Y1")
+                        .hint_text("Y → EST-20250314-Y1")
                         .desired_width(80.0),
                 );
                 ui.end_row();
@@ -929,7 +929,7 @@ fn items_table(ui: &mut egui::Ui, items: &mut Vec<Item>, overtime_rate: i64) {
         ui.end_row();
         for (i, it) in items.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
-                ui.add(text_field(&mut it.description, 320.0).hint_text("業務委託料（2026年11月分）"));
+                ui.add(text_field(&mut it.description, 320.0).hint_text("業務委託料（2025年4月分）"));
             });
             ui.add(egui::DragValue::new(&mut it.quantity).speed(0.25).range(0.0..=100_000.0).max_decimals(2));
             ui.push_id(("unit", i), |ui| {

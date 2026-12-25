@@ -291,7 +291,7 @@ pub(crate) fn render_page(w: f32, h: f32, fonts: &Fonts, draw: impl FnOnce(&mut 
     pdf.finish().map_err(|e| anyhow!("PDF 生成に失敗しました: {e:?}"))
 }
 
-/// 既定のファイル名（例: 見積書_EST-20260918-Y1.pdf / 請求書_INV-20261030-Y1_見本太郎.pdf）
+/// 既定のファイル名（例: 見積書_EST-20250314-Y1.pdf / 請求書_INV-20250430-Y1_見本太郎.pdf）
 pub fn default_file_name(doc: &Document, profile: &Profile) -> String {
     let name: String = profile.name.chars().filter(|c| !c.is_whitespace()).collect();
     match doc.kind {
@@ -578,7 +578,7 @@ mod tests {
 
     #[test]
     fn blank_order_number_is_not_printed() {
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 10, 30).unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2025, 4, 30).unwrap();
         let mut d = Document::new(DocKind::Invoice, day, &Profile::default());
         assert_eq!(order_number_text(&d), None);
         d.order_number = " 　".into();

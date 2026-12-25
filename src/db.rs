@@ -634,9 +634,9 @@ mod tests {
 
     fn sample_invoice(db: &mut Db, client: &Client) -> Document {
         let profile = db.load_profile().unwrap();
-        let mut d = Document::new(DocKind::Invoice, date(2026, 10, 30), &profile);
+        let mut d = Document::new(DocKind::Invoice, date(2025, 4, 30), &profile);
         d.apply_client(client);
-        d.subject = "2026年10月分業務委託作業請求書".into();
+        d.subject = "2025年4月分業務委託作業請求書".into();
         d.items = vec![
             Item {
                 description: "業務委託料".into(), unit: "ヶ月".into(), unit_price: 500_000, ..Item::default()
@@ -693,7 +693,7 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO clients (id, name) VALUES (1, '株式会社サンプル');
              INSERT INTO documents (id, kind, doc_number, issue_date, client_id, client_name, subject, notes)
-             VALUES (1, 'invoice', 'INV-20261030-Y1', '2026-10-30', 1, '株式会社サンプル', '件名', '備考');
+             VALUES (1, 'invoice', 'INV-20250430-Y1', '2025-04-30', 1, '株式会社サンプル', '件名', '備考');
              INSERT INTO document_items (document_id, position, description, unit_price)
              VALUES (1, 0, '業務委託料', 500000);",
         )
@@ -704,7 +704,7 @@ mod tests {
         assert_eq!(db.list_clients().unwrap()[0].default_order_number, "");
         let mut d = db.load_document(1).unwrap();
         assert_eq!((d.order_number.as_str(), d.subject.as_str(), d.notes.as_str()), ("", "件名", "備考"));
-        assert_eq!((d.doc_number.as_str(), d.totals().total()), ("INV-20261030-Y1", 550_000));
+        assert_eq!((d.doc_number.as_str(), d.totals().total()), ("INV-20250430-Y1", 550_000));
         // 開いた帳票はそのまま保存できる
         db.save_document(&mut d, "Y").unwrap();
         assert_eq!(db.load_document(1).unwrap(), d);
@@ -763,16 +763,16 @@ mod tests {
         let client = sample_client(&mut db);
         let mut d = sample_invoice(&mut db, &client);
         let id = db.save_document(&mut d, "Y").unwrap();
-        assert_eq!(d.doc_number, "INV-20261030-Y1");
+        assert_eq!(d.doc_number, "INV-20250430-Y1");
 
         let loaded = db.load_document(id).unwrap();
         assert_eq!(loaded, d);
-        assert_eq!(loaded.payment_due, Some(date(2026, 11, 30)));
+        assert_eq!(loaded.payment_due, Some(date(2025, 5, 31)));
 
         // 同じ日の 2 件目は連番が進む
         let mut d2 = sample_invoice(&mut db, &client);
         db.save_document(&mut d2, "Y").unwrap();
-        assert_eq!(d2.doc_number, "INV-20261030-Y2");
+        assert_eq!(d2.doc_number, "INV-20250430-Y2");
 
         // 更新すると明細は置き換わる
         d.items.truncate(1);
@@ -796,14 +796,14 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let client = sample_client(&mut db);
         let mut d = sample_invoice(&mut db, &client);
-        // 件名の差し込みは発行日（2026-10-30）で置き換えて表示する。保存する内容はテンプレートのまま
+        // 件名の差し込みは発行日（2025-04-30）で置き換えて表示する。保存する内容はテンプレートのまま
         d.subject = "{年}年{月}月分業務委託作業請求書".into();
         db.save_document(&mut d, "Y").unwrap();
         assert_eq!(db.load_document(d.id.unwrap()).unwrap().subject, "{年}年{月}月分業務委託作業請求書");
         let list = db.list_documents(DocKind::Invoice).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].total, d.totals().total());
-        assert_eq!(list[0].title, "2026年10月分業務委託作業請求書");
+        assert_eq!(list[0].title, "2025年4月分業務委託作業請求書");
         assert!(db.list_documents(DocKind::Estimate).unwrap().is_empty());
     }
 
